@@ -349,10 +349,21 @@ def create_pcb_part(
     return part
 
 
+_TEMPLATE_IN_LEGACY_MSG = (
+    "InvenTree part '{full_name}' rev {version} (pk={pk}) is a variant "
+    "template from a sync with --variants. A sync without --variants would "
+    "use it as a buildable assembly. Run with the module's --variants, or "
+    "delete the template and its variants in InvenTree first.")
+
+
 def create_assembly_part(api: InvenTreeAPI, category: PartCategory, name: str, version: str, image: str | None) -> Part:
     full_name = f"{name} Module"
     existing = find_part_by_name_and_revision(api, full_name, version)
     if existing is not None:
+        # `is True`: only a real template flag counts (no extra API call).
+        if getattr(existing, "is_template", False) is True:
+            raise VariantSyncError(_TEMPLATE_IN_LEGACY_MSG.format(
+                full_name=full_name, version=version, pk=existing.pk))
         log.info("Reusing existing assembly part '%s' rev %s (pk=%s)",
                  full_name, version, existing.pk)
         return existing
@@ -716,7 +727,9 @@ def _bom_lines(pcb: Part | None, entries: list[BomEntry]) -> dict[tuple[int, str
         lines[(int(pcb.pk), "")] = 1
     for entry in entries:
         for inv_part in entry.inventree_part:
-            lines[(int(inv_part.pk), entry.reference or "")] = entry.qty
+            key = (int(inv_part.pk), entry.reference or "")
+            # Repeated rows (multiset BOMs) add up instead of overwriting.
+            lines[key] = lines.get(key, 0) + entry.qty
     return lines
 
 
@@ -953,7 +966,12 @@ def main() -> None:
             reporter.record("CREATE", "PCB", f"{args.name} PCB rev {args.version}")
 
         assembly_existing = find_part_by_name_and_revision(api, f"{args.name} Module", args.version)
-        if assembly_existing is not None:
+        if assembly_existing is not None and getattr(assembly_existing, "is_template", False) is True:
+            reporter.record("FAIL", "Assembly", f"{args.name} Module rev {args.version}",
+                            _TEMPLATE_IN_LEGACY_MSG.format(
+                                full_name=f"{args.name} Module", version=args.version,
+                                pk=assembly_existing.pk))
+        elif assembly_existing is not None:
             reporter.record("REUSE", "Assembly", f"{args.name} Module rev {args.version}",
                             f"existing pk={assembly_existing.pk}")
         else:
@@ -1018,7 +1036,11 @@ def main() -> None:
         api, pcb_cat, args.name, args.version, args.pcb_image,
         fab_supplier=fab_supplier,
     )
-    assembly = create_assembly_part(api, assembly_cat, args.name, args.version, args.assembly_image)
+    try:
+        assembly = create_assembly_part(api, assembly_cat, args.name, args.version, args.assembly_image)
+    except VariantSyncError as exc:
+        print("::error::" + escape_annotation(str(exc)), file=sys.stderr)
+        sys.exit(1)
     stencil  = create_stencil_part(
         api, stencil_cat, args.name, args.version, args.stencil_image,
         fab_supplier=fab_supplier,

@@ -884,3 +884,59 @@ def test_variant_bom_csv_validated(fm, monkeypatch, capsys, content, ok):
     assert exc.value.code == 1
     assert "not a KiBot BOM CSV" in capsys.readouterr().err
     assert fake.bom == snapshot
+
+
+def _legacy_argv(tmp_path, csv_file, extra=()):
+    img = tmp_path / "img.png"
+    img.write_text("x")
+    return ["--csv_file", str(csv_file), "--name", "FMTransceiver", "--version", "1.0",
+            "--pcb_image", str(img), "--assembly_image", str(img),
+            "--output_dir", str(tmp_path), "--no-pcb-supplier", *extra]
+
+
+def test_legacy_sync_rejects_existing_template(fm, tmp_path, monkeypatch, capsys):
+    """Dropping --variants after a variant sync at the same revision must not
+    turn the template into a 'buildable' legacy assembly."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    snapshot = [dict(b) for b in fake.bom]
+    csv_file = fm / "2m" / "FMTransceiver-2m-bom.csv"
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, _legacy_argv(tmp_path, csv_file))
+    assert exc.value.code == 1
+    assert "variant template" in capsys.readouterr().err
+    assert fake.bom == snapshot
+
+
+def test_legacy_dry_run_flags_existing_template(fm, tmp_path, monkeypatch):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    csv_file = fm / "2m" / "FMTransceiver-2m-bom.csv"
+    reporters = []
+
+    class Recording(bom_export.DryRunReporter):
+        def __init__(self):
+            super().__init__()
+            reporters.append(self)
+
+    monkeypatch.setattr(bom_export, "DryRunReporter", Recording)
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, _legacy_argv(tmp_path, csv_file, ("--dry-run",)))
+    assert exc.value.code == 1
+    fails = [r for r in reporters[0].records if r.action == "FAIL"]
+    assert [r.category for r in fails] == ["Assembly"]
+    assert "variant template" in fails[0].detail
+
+
+def test_reconcile_sums_repeated_rows():
+    from bom_export import reconcile_bom
+
+    fake = FakeInvenTree()
+    asm = fake.add_part(name="A")
+    part = MagicMock(pk=7)
+    rows = [SimpleNamespace(reference="R1", qty=1, inventree_part=[part]) for _ in range(2)]
+    with patch("bom_export.BomItem") as BI:
+        BI.list.side_effect = fake.bom_list
+        BI.create.side_effect = fake.bom_create
+        reconcile_bom(MagicMock(), asm, None, rows, inherited=False)
+    assert [(b["reference"], b["quantity"]) for b in fake.bom_creates] == [("R1", 2)]
