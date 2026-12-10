@@ -100,6 +100,7 @@ jobs:
 - With `variants` every listed variant is exported in full into `<variant>/`: `2m/<P>-2m-bom.csv`, `2m/JLCPCB/<P>-2m_bom_jlc.csv`, …; `default/<P>-bom.csv` for the base. Link them from `doc/index.md` with the variant path, e.g. `[BOM](2m/{{ site.data.project.name }}-2m-bom.html)`.
 - Names must exist in the `.kicad_pro` (except `default`), use only `A-Z a-z 0-9 . _ + -`, and must not start with `v<digit>` (major-archive folders). Anything else fails the run before KiBot starts.
 - InvenTree: one shared `<P> PCB`, a template `<P> Module` with the BOM lines common to all variants (inherited) and one `<P> <variant> Module` (`<P> Module (default)`) per variant with its own lines.
+  On every sync the BOMs of these Parts are **reconciled** to the KiCad BOM: lines added by hand in InvenTree are deleted (logged as warnings). If Part matching fails, the BOMs are left untouched for that run. Removing a variant from the list at the same release revision aborts the sync until the orphaned variant Part is deleted in InvenTree.
 - Background and KiBot workaround: `docs/superpowers/specs/2026-12-10-design-variants-design.md`, `docs/superpowers/specs/2026-12-10-variants-spike.md`.
 
 ### `.github/workflows/auto-release.yaml`

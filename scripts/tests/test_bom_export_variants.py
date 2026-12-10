@@ -125,6 +125,10 @@ class FakeInvenTree:
         self.part_creates.append(dict(data))
         return self.add_part(**data)
 
+    def part_list(self, api, variant_of=None, **kwargs):
+        return [p for p in self.parts
+                if variant_of is not None and p.variant_of == variant_of]
+
     def find(self, api, name, revision):
         for p in self.parts:
             if p.name == name and p.revision == revision:
@@ -184,18 +188,20 @@ class FakeInvenTree:
         return matches[0]
 
 
-def run_main(monkeypatch, fake: FakeInvenTree, argv: list[str], project_file: Path | None = None):
+def run_main(monkeypatch, fake: FakeInvenTree, argv: list[str], project_file: Path | None = None,
+             match=None):
     monkeypatch.setattr(sys, "argv", ["bom_export.py", *argv])
     with ExitStack() as st:
         st.enter_context(patch("bom_export.InvenTreeAPI"))
         st.enter_context(patch("bom_export.load_category_map", return_value={}))
         st.enter_context(patch("bom_export.ensure_parts_exist", side_effect=fake.ensure_parts_exist))
-        st.enter_context(patch("bom_export.match_supplier_parts"))
+        st.enter_context(patch("bom_export.match_supplier_parts", side_effect=match))
         st.enter_context(patch("bom_export.get_category_by_name",
                                side_effect=lambda api, n: SimpleNamespace(pk=hash(n) % 100)))
         st.enter_context(patch("bom_export.find_part_by_name_and_revision", side_effect=fake.find))
         PART = st.enter_context(patch("bom_export.Part"))
         PART.create.side_effect = fake.part_create
+        PART.list.side_effect = fake.part_list
         BI = st.enter_context(patch("bom_export.BomItem"))
         BI.list.side_effect = fake.bom_list
         BI.create.side_effect = fake.bom_create
@@ -705,17 +711,46 @@ def test_variant_added_at_same_revision_reconciles(fm, monkeypatch):
     v70 = fake.by_name("FMTransceiver 70cm Module")
     assert {k[0] for k in _lines(fake, v70)} == {"C3001505", "139-LFCN-490"}
 
-    # And back to '2m' only: the 2m variant's own lines move to the template
-    run_main(monkeypatch, fake, variant_argv(fm, "2m"))
-    assert {k[0] for k in _lines(fake, template)} == {
-        "FMTransceiver PCB", "C1525", "C17414", "C3001504", "139-LFCN-180"}
-    assert _lines(fake, v2m) == {}
-
     # Idempotent from here on
     saves, deletes, creates = len(fake.bom_saves), len(fake.bom_deletes), len(fake.bom_creates)
-    run_main(monkeypatch, fake, variant_argv(fm, "2m"))
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
     assert (len(fake.bom_saves), len(fake.bom_deletes), len(fake.bom_creates)) == \
         (saves, deletes, creates)
+
+
+def test_variant_removed_at_same_revision_aborts(fm, monkeypatch, capsys):
+    """'2m,70cm' then '2m' at the same revision: the 70cm Part would keep
+    inheriting the grown common lines (SA818V + its own SA818U). Abort
+    before touching any BomItem."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    snapshot = [dict(b) for b in fake.bom]
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m"))
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert any(l.startswith("::error::") and "FMTransceiver 70cm Module" in l
+               for l in err.splitlines())
+    assert fake.bom == snapshot
+
+
+def test_matching_errors_skip_bom_reconcile(fm, monkeypatch):
+    """A Part that could not be resolved (transient API error) must not make
+    reconcile_bom delete its existing line."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    snapshot = [dict(b) for b in fake.bom]
+
+    def failing_match(api, entries, collector=None, reporter=None):
+        for e in entries:
+            if e.reference == "C1":
+                e.inventree_part = []
+                collector.add("Parts", "C1", "SupplierPart lookup failed")
+
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"), match=failing_match)
+    assert exc.value.code == 1
+    assert fake.bom == snapshot and fake.bom_deletes == []
 
 
 def test_reconcile_never_touches_inherited_template_lines(monkeypatch):
@@ -747,3 +782,16 @@ def test_reconcile_fixes_quantity(monkeypatch):
         BI.create.side_effect = fake.bom_create
         reconcile_bom(MagicMock(), asm, None, [entry], inherited=False)
     assert fake.bom_saves == [(7, "R1", {"quantity": 3})] and fake.bom_creates == []
+
+
+
+def test_dry_run_flags_orphan_variant(fm, monkeypatch, capsys):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    creates = len(fake.part_creates)
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m", extra=("--dry-run",)))
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert "FMTransceiver 70cm Module" in out and "not in --variants" in out
+    assert len(fake.part_creates) == creates
