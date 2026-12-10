@@ -1,0 +1,558 @@
+"""Tests for bom_export.py's variant mode (template + variant parts).
+
+A small in-memory fake of the InvenTree objects used by bom_export
+(Part.create, find_part_by_name_and_revision, BomItem.list/create) lets
+main() run end-to-end against a tmp_path output folder laid out like the
+export-production action produces it in variant mode.
+"""
+from __future__ import annotations
+
+import sys
+from collections import Counter
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import bom_export  # noqa: E402
+from bom_export import (  # noqa: E402
+    VariantSyncError,
+    create_template_part,
+    create_variant_part,
+    main,
+    populate_bom,
+    stencils_identical,
+    variant_part_name,
+)
+from inventree_sync.variants_bom import bom_key  # noqa: E402
+from variants import file_stem  # noqa: E402
+
+CSV_HEADER = (
+    "Row,Description,Part,References,Value,Footprint,Quantity Per PCB,"
+    "Status,Datasheet,LCSC,MOUSER,SnapEDA_Link\n"
+)
+
+# (reference, value, qty, lcsc, mouser)
+COMMON = [
+    ("C1", "100n", 1, "C1525", ""),
+    ("R1", "10k", 1, "C17414", ""),
+]
+FM_BOMS = {
+    "2m": COMMON + [
+        ("U101", "SA818V", 1, "C3001504", ""),
+        ("FL101", "LFCN-180", 1, "", "139-LFCN-180"),
+    ],
+    "70cm": COMMON + [
+        ("U101", "SA818U", 1, "C3001505", ""),
+        ("FL101", "LFCN-490", 1, "", "139-LFCN-490"),
+    ],
+}
+
+SVG_TEMPLATE = (
+    '<?xml version="1.0" standalone="no"?>\n'
+    '<svg xmlns:svg="http://www.w3.org/2000/svg">\n'
+    "<title>SVG Image created as FMTransceiver-F_Paste.svg date {date} </title>\n"
+    "{body}\n</svg>\n"
+)
+PASTE = '<path d="M 1 1 L 2 2"/>'
+
+
+def _csv(rows) -> str:
+    lines = [CSV_HEADER]
+    for i, (ref, value, qty, lcsc, mouser) in enumerate(rows, 1):
+        lines.append(
+            f'{i},desc,X,"{ref}",{value},FP,{qty}, ,~,"{lcsc}","{mouser}",\n')
+    return "".join(lines)
+
+
+def make_output(tmp_path: Path, project: str, boms: dict, stencils: dict | None = None) -> Path:
+    """Build <out>/<v>/<stem>-… for every variant in *boms*."""
+    out = tmp_path / "output"
+    for i, (v, rows) in enumerate(boms.items()):
+        d = out / v
+        (d / "JLCPCB").mkdir(parents=True)
+        stem = file_stem(project, v)
+        (d / f"{stem}-bom.csv").write_text(_csv(rows))
+        for suffix in ("3D_top-with.png", "3D_top-without.png", "stencil_top.png",
+                       "3D.step", "3D_top.png", "3D_bottom.png", "schematic.pdf",
+                       "bom.html", "ibom.html"):
+            (d / f"{stem}-{suffix}").write_text(f"{v}-{suffix}")
+        body = (stencils or {}).get(v, PASTE)
+        (d / f"{stem}-stencil_top.svg").write_text(
+            SVG_TEMPLATE.format(date=f"2026-12-10T10:0{i}:00", body=body))
+    return out
+
+
+class FakeInvenTree:
+    """Minimal stateful stand-in for the InvenTree server."""
+
+    def __init__(self) -> None:
+        self.parts: list[MagicMock] = []
+        self.bom: list[dict] = []
+        self.part_creates: list[dict] = []
+        self.bom_creates: list[dict] = []
+        self.component_parts: dict[str, MagicMock] = {}
+        self.ensure_calls: list[list] = []
+        self.min_stock_calls: list[tuple[list, int]] = []
+        self.cost_calls: list[tuple] = []
+        self.attach_calls: list[tuple] = []
+        self.related: list[tuple] = []
+        self._pk = 1000
+
+    def _new_pk(self) -> int:
+        self._pk += 1
+        return self._pk
+
+    def add_part(self, **data) -> MagicMock:
+        p = MagicMock()
+        p.pk = self._new_pk()
+        p.name = data["name"]
+        p.revision = data.get("revision")
+        p.is_template = data.get("is_template", False)
+        p.variant_of = data.get("variant_of")
+        p.uploadImage = MagicMock(return_value=True)
+        self.parts.append(p)
+        return p
+
+    # -- patched API surface -------------------------------------------------
+    def part_create(self, api, data):
+        self.part_creates.append(dict(data))
+        return self.add_part(**data)
+
+    def find(self, api, name, revision):
+        for p in self.parts:
+            if p.name == name and p.revision == revision:
+                return p
+        return None
+
+    def bom_list(self, api, part):
+        return [SimpleNamespace(sub_part=b["sub_part"], reference=b["reference"])
+                for b in self.bom if b["part"] == part]
+
+    def bom_create(self, api, data):
+        self.bom_creates.append(dict(data))
+        self.bom.append(dict(data))
+
+    def ensure_parts_exist(self, api, entries, category_map=None, reporter=None):
+        self.ensure_calls.append(list(entries))
+        for e in entries:
+            if reporter is not None:
+                reporter.record("CREATE", "Parts", e.reference)
+                continue
+            key = (e.lcsc + e.mouser)[0]
+            if key not in self.component_parts:
+                cp = MagicMock()
+                cp.pk = self._new_pk()
+                cp.name = key
+                self.component_parts[key] = cp
+            e.inventree_part.append(self.component_parts[key])
+
+    def items_for(self, part) -> list[dict]:
+        return [b for b in self.bom if b["part"] == part.pk]
+
+    def by_name(self, name) -> MagicMock:
+        matches = [p for p in self.parts if p.name == name]
+        assert len(matches) == 1, f"{name}: {len(matches)} parts"
+        return matches[0]
+
+
+def run_main(monkeypatch, fake: FakeInvenTree, argv: list[str], project_file: Path | None = None):
+    monkeypatch.setattr(sys, "argv", ["bom_export.py", *argv])
+    with ExitStack() as st:
+        st.enter_context(patch("bom_export.InvenTreeAPI"))
+        st.enter_context(patch("bom_export.load_category_map", return_value={}))
+        st.enter_context(patch("bom_export.ensure_parts_exist", side_effect=fake.ensure_parts_exist))
+        st.enter_context(patch("bom_export.match_supplier_parts"))
+        st.enter_context(patch("bom_export.get_category_by_name",
+                               side_effect=lambda api, n: SimpleNamespace(pk=hash(n) % 100)))
+        st.enter_context(patch("bom_export.find_part_by_name_and_revision", side_effect=fake.find))
+        PART = st.enter_context(patch("bom_export.Part"))
+        PART.create.side_effect = fake.part_create
+        BI = st.enter_context(patch("bom_export.BomItem"))
+        BI.list.side_effect = fake.bom_list
+        BI.create.side_effect = fake.bom_create
+        st.enter_context(patch("bom_export.ensure_related_parts",
+                               side_effect=lambda api, a, b: fake.related.append((a.name, b.name))))
+        st.enter_context(patch("bom_export.generate_cost_report",
+                               side_effect=lambda api, a, e: fake.cost_calls.append((a.name, list(e)))))
+        st.enter_context(patch("bom_export.attach_kibot_outputs",
+                               side_effect=lambda *a: fake.attach_calls.append(a)))
+        st.enter_context(patch("bom_export._update_min_stock",
+                               side_effect=lambda e, n: fake.min_stock_calls.append((list(e), n))))
+        st.enter_context(patch("bom_export.get_or_create_supplier", return_value=None))
+        main()
+
+
+def variant_argv(out: Path, variants: str, name="FMTransceiver", extra=()):
+    return ["--name", name, "--version", "1.0", "--variants", variants,
+            "--output_dir", str(out), "--no-pcb-supplier", *extra]
+
+
+@pytest.fixture
+def fm(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # no FMTransceiver.kicad_pro here
+    return make_output(tmp_path, "FMTransceiver", FM_BOMS)
+
+
+# ---------------------------------------------------------------------------
+# Naming / helpers
+# ---------------------------------------------------------------------------
+
+def test_default_variant_name():
+    assert variant_part_name("DeviceTester", "default") == "DeviceTester Module (default)"
+    assert variant_part_name("FMTransceiver", "2m") == "FMTransceiver 2m Module"
+
+
+def test_stencils_identical_ignores_timestamps(tmp_path):
+    a = tmp_path / "a.svg"
+    b = tmp_path / "b.svg"
+    a.write_text(SVG_TEMPLATE.format(date="2026-12-10T10:00:00", body=PASTE))
+    b.write_text(SVG_TEMPLATE.format(date="2026-12-11T23:59:59", body=PASTE))
+    assert stencils_identical([a, b])
+    # svg:title variant (namespaced element) is normalised too
+    b.write_text(b.read_text().replace("<title>", "<svg:title>").replace("</title>", "</svg:title>"))
+    a.write_text(a.read_text().replace("<title>", "<svg:title>").replace("</title>", "</svg:title>"))
+    assert stencils_identical([a, b])
+
+
+def test_stencils_identical_detects_paste_difference(tmp_path):
+    a = tmp_path / "a.svg"
+    b = tmp_path / "b.svg"
+    a.write_text(SVG_TEMPLATE.format(date="2026-12-10T10:00:00", body=PASTE))
+    b.write_text(SVG_TEMPLATE.format(date="2026-12-10T10:00:00", body=PASTE + PASTE))
+    assert not stencils_identical([a, b])
+
+
+def test_stencils_identical_missing_file_is_not_identical(tmp_path):
+    a = tmp_path / "a.svg"
+    a.write_text(SVG_TEMPLATE.format(date="2026-12-10T10:00:00", body=PASTE))
+    assert not stencils_identical([a, tmp_path / "missing.svg"])
+
+
+def test_populate_bom_without_pcb_and_inherited():
+    api = MagicMock()
+    fake = FakeInvenTree()
+    asm = fake.add_part(name="A", revision="1")
+    sub = MagicMock(pk=7)
+    entry = SimpleNamespace(reference="R1", qty=2, inventree_part=[sub])
+    with patch("bom_export.BomItem") as BI:
+        BI.list.side_effect = fake.bom_list
+        BI.create.side_effect = fake.bom_create
+        populate_bom(api, asm, None, [entry], inherited=True)
+        populate_bom(api, asm, None, [entry], inherited=True)  # idempotent
+    assert fake.bom_creates == [{
+        "part": asm.pk, "sub_part": 7, "reference": "R1", "quantity": 2,
+        "inherited": True,
+    }]
+
+
+# ---------------------------------------------------------------------------
+# Part creation
+# ---------------------------------------------------------------------------
+
+def test_existing_non_template_module_fails_in_create_template_part():
+    fake = FakeInvenTree()
+    fake.add_part(name="FMTransceiver Module", revision="1.0", is_template=False)
+    with patch("bom_export.find_part_by_name_and_revision", side_effect=fake.find), \
+         patch("bom_export.Part") as PART:
+        with pytest.raises(VariantSyncError, match="not a template"):
+            create_template_part(MagicMock(), SimpleNamespace(pk=1),
+                                 "FMTransceiver", "1.0", None)
+    PART.create.assert_not_called()
+
+
+def test_existing_variant_with_wrong_template_fails():
+    fake = FakeInvenTree()
+    template = fake.add_part(name="FMTransceiver Module", revision="1.0", is_template=True)
+    fake.add_part(name="FMTransceiver 2m Module", revision="1.0", variant_of=template.pk + 99)
+    with patch("bom_export.find_part_by_name_and_revision", side_effect=fake.find), \
+         patch("bom_export.Part") as PART:
+        with pytest.raises(VariantSyncError, match="variant_of"):
+            create_variant_part(MagicMock(), SimpleNamespace(pk=1), template,
+                                "FMTransceiver", "2m", "1.0", None)
+    PART.create.assert_not_called()
+
+
+def test_create_variant_part_reuses_matching_existing():
+    fake = FakeInvenTree()
+    template = fake.add_part(name="FMTransceiver Module", revision="1.0", is_template=True)
+    existing = fake.add_part(name="FMTransceiver 2m Module", revision="1.0", variant_of=template.pk)
+    with patch("bom_export.find_part_by_name_and_revision", side_effect=fake.find), \
+         patch("bom_export.Part") as PART:
+        got = create_variant_part(MagicMock(), SimpleNamespace(pk=1), template,
+                                  "FMTransceiver", "2m", "1.0", None)
+    assert got is existing
+    PART.create.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# main() in variant mode
+# ---------------------------------------------------------------------------
+
+def test_template_and_variants_created(fm, monkeypatch):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+
+    names = Counter(c["name"] for c in fake.part_creates)
+    assert names == Counter({
+        "FMTransceiver PCB": 1,
+        "FMTransceiver Module": 1,
+        "FMTransceiver 2m Module": 1,
+        "FMTransceiver 70cm Module": 1,
+        "FMTransceiver SMT Stencil": 1,
+    })
+    create = {c["name"]: c for c in fake.part_creates}
+    tpl = create["FMTransceiver Module"]
+    assert tpl["is_template"] is True and tpl["assembly"] is True and tpl["component"] is True
+    template = fake.by_name("FMTransceiver Module")
+    pcb = fake.by_name("FMTransceiver PCB")
+    for v in ("2m", "70cm"):
+        c = create[f"FMTransceiver {v} Module"]
+        assert c["variant_of"] == template.pk
+        assert c["assembly"] and c["trackable"] and c["component"]
+
+    # Template BOM: PCB + common (C1, R1), all inherited
+    t_items = fake.items_for(template)
+    assert sorted(i["reference"] for i in t_items) == ["", "C1", "R1"]
+    assert any(i["sub_part"] == pcb.pk for i in t_items)
+    assert all(i["inherited"] is True for i in t_items)
+
+    # Variant BOMs: diff only, not inherited, no PCB
+    for v in ("2m", "70cm"):
+        vp = fake.by_name(f"FMTransceiver {v} Module")
+        items = fake.items_for(vp)
+        assert sorted(i["reference"] for i in items) == ["FL101", "U101"]
+        assert all(i.get("inherited", False) is False for i in items)
+        assert not any(i["sub_part"] == pcb.pk for i in items)
+
+    # Union matched once, deduplicated: C1, R1 + 2x(U101, FL101)
+    assert len(fake.ensure_calls) == 1
+    assert len(fake.ensure_calls[0]) == 6
+
+    # Images: PCB from first variant's without.png, variants their own with.png
+    pcb.uploadImage.assert_called_once_with(str(fm / "2m" / "FMTransceiver-2m-3D_top-without.png"))
+    template.uploadImage.assert_called_once_with(str(fm / "2m" / "FMTransceiver-2m-3D_top-with.png"))
+    fake.by_name("FMTransceiver 70cm Module").uploadImage.assert_called_once_with(
+        str(fm / "70cm" / "FMTransceiver-70cm-3D_top-with.png"))
+
+    # Cost report + min stock per variant with the FULL variant BOM
+    assert [(n, len(e)) for n, e in fake.cost_calls] == [
+        ("FMTransceiver 2m Module", 4), ("FMTransceiver 70cm Module", 4)]
+    assert [(len(e), n) for e, n in fake.min_stock_calls] == [(4, 10), (4, 10)]
+
+    # Attachments: PCB only from first folder, each variant its own folder
+    assert len(fake.attach_calls) == 2
+    (_, pcb0, asm0, st0, dir0), (_, pcb1, asm1, st1, dir1) = fake.attach_calls
+    assert pcb0 is pcb and pcb1 is None
+    assert asm0.name == "FMTransceiver 2m Module" and Path(dir0) == fm / "2m"
+    assert asm1.name == "FMTransceiver 70cm Module" and Path(dir1) == fm / "70cm"
+    # Shared stencil gets its files once (from the first folder)
+    assert st0.name == "FMTransceiver SMT Stencil" and st1 is None
+
+
+def test_inherited_plus_own_reconstruct_each_variant(tmp_path, monkeypatch):
+    """Review Focus 1 at integration level: regrouped C1,C2 line."""
+    monkeypatch.chdir(tmp_path)
+    boms = {
+        "a": [("C1,C2", "100n", 2, "C1525", ""), ("R1", "10k", 1, "C17414", "")],
+        "b": [("C1", "100n", 1, "C1525", ""), ("C2", "1u", 1, "C15849", ""),
+              ("R1", "10k", 1, "C17414", "")],
+    }
+    out = make_output(tmp_path, "Mod", boms)
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(out, "a,b", name="Mod"))
+
+    template = fake.by_name("Mod Module")
+    pcb = fake.by_name("Mod PCB")
+    inherited = [(i["sub_part"], i["reference"], i["quantity"])
+                 for i in fake.items_for(template) if i["sub_part"] != pcb.pk]
+    for v, rows in boms.items():
+        own = [(i["sub_part"], i["reference"], i["quantity"])
+               for i in fake.items_for(fake.by_name(f"Mod {v} Module"))]
+        expected = [(fake.component_parts[lcsc].pk, ref, qty)
+                    for ref, _val, qty, lcsc, _m in rows]
+        assert sorted(inherited + own) == sorted(expected)
+
+
+def test_rerun_is_idempotent(fm, monkeypatch):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    parts_before = len(fake.part_creates)
+    bom_before = len(fake.bom_creates)
+    assert parts_before and bom_before
+
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert len(fake.part_creates) == parts_before
+    assert len(fake.bom_creates) == bom_before
+
+
+def test_existing_non_template_module_fails(fm, monkeypatch, caplog):
+    fake = FakeInvenTree()
+    fake.add_part(name="FMTransceiver Module", revision="1.0", is_template=False)
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert exc.value.code == 1
+    assert "not a template" in caplog.text
+    created = [c["name"] for c in fake.part_creates]
+    assert not any("2m" in n or "70cm" in n for n in created)
+    assert "FMTransceiver PCB" not in created
+    assert fake.bom_creates == []
+    assert fake.ensure_calls == []  # aborted before any component Part sync
+
+
+def test_stencil_shared_when_paste_identical(fm, monkeypatch):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    stencils = [c["name"] for c in fake.part_creates if "Stencil" in c["name"]]
+    assert stencils == ["FMTransceiver SMT Stencil"]
+    stencil = fake.by_name("FMTransceiver SMT Stencil")
+    stencil.uploadImage.assert_called_once_with(
+        str(fm / "2m" / "FMTransceiver-2m-stencil_top.png"))
+    assert fake.related == [("FMTransceiver PCB", "FMTransceiver SMT Stencil")]
+
+
+def test_stencil_per_variant_when_paste_differs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    boms = {
+        "default": [("C1", "100n", 1, "C1525", ""), ("J201", "USB-C", 1, "C165948", "")],
+        "Slot": [("C1", "100n", 1, "C1525", "")],
+    }
+    out = make_output(tmp_path, "DeviceTester", boms,
+                      stencils={"default": PASTE + PASTE, "Slot": PASTE})
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(out, "default,Slot", name="DeviceTester"))
+
+    stencils = sorted(c["name"] for c in fake.part_creates if "Stencil" in c["name"])
+    assert stencils == ["DeviceTester SMT Stencil (default)", "DeviceTester Slot SMT Stencil"]
+    assert fake.by_name("DeviceTester Module (default)").variant_of == \
+        fake.by_name("DeviceTester Module").pk
+    # Each variant's stencil gets its own folder's files
+    by_asm = {a[2].name: a[3].name for a in fake.attach_calls}
+    assert by_asm == {
+        "DeviceTester Module (default)": "DeviceTester SMT Stencil (default)",
+        "DeviceTester Slot Module": "DeviceTester Slot SMT Stencil",
+    }
+    # Slot has an empty diff → no own BomItems
+    assert fake.items_for(fake.by_name("DeviceTester Slot Module")) == []
+
+
+def test_unknown_variant_rejected_against_project_file(fm, monkeypatch, caplog):
+    (Path.cwd() / "FMTransceiver.kicad_pro").write_text(
+        '{"schematic": {"variants": [{"name": "2m"}, {"name": "70cm"}]}}')
+    fake = FakeInvenTree()
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70m"))
+    assert exc.value.code == 1
+    assert "70m" in caplog.text
+    assert fake.part_creates == []
+
+
+def test_missing_variant_csv_fails(fm, monkeypatch, caplog):
+    (fm / "70cm" / "FMTransceiver-70cm-bom.csv").unlink()
+    fake = FakeInvenTree()
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert exc.value.code == 1
+    assert "FMTransceiver-70cm-bom.csv" in caplog.text
+    assert fake.part_creates == []
+
+
+def test_variants_requires_output_dir(fm, monkeypatch):
+    fake = FakeInvenTree()
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, ["--name", "FMTransceiver", "--version", "1.0",
+                                     "--variants", "2m,70cm"])
+    assert exc.value.code == 2
+
+
+def test_dry_run_variants(fm, monkeypatch, capsys):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm", extra=("--dry-run",)))
+    assert fake.part_creates == []
+    assert fake.bom_creates == []
+    report = capsys.readouterr().out
+    for target in ("FMTransceiver Module rev 1.0",
+                   "FMTransceiver 2m Module rev 1.0",
+                   "FMTransceiver 70cm Module rev 1.0",
+                   "FMTransceiver PCB rev 1.0",
+                   "FMTransceiver SMT Stencil rev 1.0"):
+        assert target in report
+
+
+def test_dry_run_variants_flags_non_template_module(fm, monkeypatch, capsys):
+    fake = FakeInvenTree()
+    fake.add_part(name="FMTransceiver Module", revision="1.0", is_template=False)
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm", extra=("--dry-run",)))
+    assert exc.value.code == 1
+    assert "not a template" in capsys.readouterr().out
+    assert fake.part_creates == []
+
+
+# ---------------------------------------------------------------------------
+# Old path unchanged
+# ---------------------------------------------------------------------------
+
+def test_no_variants_path_unchanged(tmp_path, monkeypatch):
+    csv_file = tmp_path / "P-bom.csv"
+    csv_file.write_text(_csv(COMMON))
+    img = tmp_path / "img.png"
+    img.write_text("x")
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, [
+        "--csv_file", str(csv_file), "--name", "P", "--version", "1.0",
+        "--pcb_image", str(img), "--assembly_image", str(img),
+        "--stencil_image", str(img), "--output_dir", str(tmp_path),
+        "--no-pcb-supplier",
+    ])
+    assert fake.part_creates == [
+        {"category": fake.part_creates[0]["category"], "name": "P PCB",
+         "revision": "1.0", "component": True},
+        {"category": fake.part_creates[1]["category"], "name": "P Module",
+         "revision": "1.0", "component": True, "assembly": True, "trackable": True},
+        {"category": fake.part_creates[2]["category"], "name": "P SMT Stencil",
+         "revision": "1.0", "component": True},
+    ]
+    module = fake.by_name("P Module")
+    pcb = fake.by_name("P PCB")
+    # Legacy payloads are unchanged: no "inherited" key at all
+    assert fake.bom_creates == [
+        {"part": module.pk, "sub_part": pcb.pk, "reference": "", "quantity": 1},
+        {"part": module.pk, "sub_part": fake.component_parts["C1525"].pk,
+         "reference": "C1", "quantity": 1},
+        {"part": module.pk, "sub_part": fake.component_parts["C17414"].pk,
+         "reference": "R1", "quantity": 1},
+    ]
+    assert len(fake.attach_calls) == 1
+    assert fake.attach_calls[0][1:] == (pcb, module, fake.by_name("P SMT Stencil"), str(tmp_path))
+
+
+def test_no_variants_still_requires_csv(monkeypatch, tmp_path):
+    fake = FakeInvenTree()
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, ["--name", "P", "--version", "1.0"])
+    assert exc.value.code == 2
+
+
+def test_empty_variants_uses_legacy_path(tmp_path, monkeypatch):
+    """--variants "" (workflow input unset) behaves like no --variants."""
+    csv_file = tmp_path / "P-bom.csv"
+    csv_file.write_text(_csv(COMMON))
+    img = tmp_path / "img.png"
+    img.write_text("x")
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, [
+        "--csv_file", str(csv_file), "--name", "P", "--version", "1.0",
+        "--pcb_image", str(img), "--assembly_image", str(img),
+        "--variants", "", "--no-pcb-supplier",
+    ])
+    assert [c["name"] for c in fake.part_creates] == ["P PCB", "P Module", "P SMT Stencil"]
+
+
+def test_bom_key_import_sanity():
+    # bom_export re-uses the shared key; guard against accidental divergence
+    assert bom_export.bom_key is bom_key

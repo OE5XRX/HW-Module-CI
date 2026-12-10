@@ -136,6 +136,7 @@ jobs:
           MOUSER_API_KEY:      ${{ secrets.MOUSER_API_KEY }}
           PROJECT:             ${{ steps.setup.outputs.project-name }}
           REF_NAME:            ${{ github.ref_name }}
+          VARIANTS:            ${{ steps.export.outputs.variants }}
         run: |
           set -euo pipefail
           # --name uses the KiCad-project-name (e.g. "PowerBoard"), not the
@@ -147,6 +148,16 @@ jobs:
           # 'Inject release version' step above already follows.
           VERSION="${REF_NAME#v}"
           pip install -r _ci/scripts/requirements.txt
+          if [ -n "${VARIANTS}" ]; then
+            # Design variants: template "<P> Module" + one variant Part per
+            # entry; CSVs and images come from output/<variant>/.
+            python3 _ci/scripts/bom_export.py \
+              --variants   "$(paste -sd, - <<< "${VARIANTS}")" \
+              --name       "${PROJECT}" \
+              --version    "${VERSION}" \
+              --output_dir "output/"
+            exit 0
+          fi
           python3 _ci/scripts/bom_export.py \
             --csv_file       "output/${PROJECT}-bom.csv" \
             --name           "${PROJECT}" \
