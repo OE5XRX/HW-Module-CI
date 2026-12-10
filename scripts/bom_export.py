@@ -26,6 +26,8 @@ import logging
 import re
 import sys
 from pathlib import Path
+
+import requests
 from typing import Optional
 
 from inventree.api import InvenTreeAPI
@@ -435,15 +437,42 @@ def variant_part_name(name: str, variant: str) -> str:
     return f"{name} {variant} Module"
 
 
-def _orphan_variants(api: InvenTreeAPI, template: Part, managed: list[Part]) -> list[Part]:
-    """Variant Parts of *template* that are not in this run's variant list.
+def _template_variants(api: InvenTreeAPI, template: Part) -> list[Part]:
+    """All variant Parts of *template*.
 
-    Their effective BOM would be wrong once the template's common lines are
-    recomputed without them, and this script does not reconcile them.
+    ``raise_error=True``: the inventree client otherwise returns ``[]`` on
+    an HTTP error, which would look like "no variants" and let the sync
+    recompute the template's common lines without them.  The result is
+    re-filtered because some servers ignore unknown filters.
     """
-    managed_pks = {int(p.pk) for p in managed}
-    return [p for p in Part.list(api, variant_of=template.pk)
-            if int(p.pk) not in managed_pks]
+    try:
+        parts = Part.list(api, variant_of=template.pk, raise_error=True)
+    except requests.exceptions.RequestException as exc:
+        raise VariantSyncError(
+            f"Could not list the variants of '{template.name}' (pk={template.pk}): "
+            f"{exc}. Aborting before any change; re-run.") from exc
+    return [p for p in parts
+            if getattr(p, "variant_of", None) is not None
+            and int(p.variant_of) == int(template.pk)]
+
+
+def check_no_orphan_variants(api: InvenTreeAPI, template: Part, name: str,
+                             variants: list[str], version: str) -> None:
+    """Raise :class:`VariantSyncError` if *template* has variant Parts that
+    are not in *variants* (compared by name, before any variant Part is
+    created).  Their effective BOM would become wrong once the template's
+    common lines are recomputed without them, and this script does not
+    reconcile them."""
+    expected = {variant_part_name(name, v) for v in variants}
+    orphans = [p.name for p in _template_variants(api, template)
+               if p.name not in expected]
+    if orphans:
+        raise VariantSyncError(
+            f"Template '{template.name}' rev {version} has variant Part(s) "
+            f"not in --variants: {', '.join(orphans)}. The template's common "
+            "BOM lines are computed from --variants only, so their effective "
+            "BOM would become wrong. Delete those Parts in InvenTree or add "
+            "the variants back, and re-run.")
 
 
 def variant_stencil_name(name: str, variant: str) -> str:
@@ -723,7 +752,9 @@ def reconcile_bom(
     desired = _bom_lines(pcb, entries)
     seen: set[tuple[int, str]] = set()
     created = updated = deleted = 0
-    for item in BomItem.list(api, part=assembly.pk):
+    # raise_error: an empty list after an HTTP error would make every line
+    # look missing and duplicate the whole BOM.
+    for item in BomItem.list(api, part=assembly.pk, raise_error=True):
         if int(getattr(item, "part", assembly.pk)) != int(assembly.pk):
             continue  # inherited from the template, not ours to change
         key = (int(item.sub_part), item.reference or "")
@@ -1108,6 +1139,19 @@ def _match_variant_entries(
                 e.inventree_part = list(rep.inventree_part)
 
 
+def _reconcile_or_stop(api, assembly, pcb, entries, inherited: bool,
+                       collector: ErrorCollector) -> bool:
+    """reconcile_bom; on an API error record it and return False so the
+    remaining BOMs are left alone for this run (re-run heals)."""
+    try:
+        reconcile_bom(api, assembly, pcb, entries, inherited=inherited)
+        return True
+    except requests.exceptions.RequestException as exc:
+        collector.add("BomItems", getattr(assembly, "name", str(assembly.pk)),
+                      f"BOM reconcile failed ({exc}); remaining BOMs skipped")
+        return False
+
+
 def _max_need_entries(boms: dict[str, list[BomEntry]]) -> list[BomEntry]:
     """One entry per InvenTree Part pk carrying its highest qty over all
     variants (the full variant BOMs), for a single ``_update_min_stock``."""
@@ -1176,12 +1220,11 @@ def _dry_run_variants(
                          find(api, stencil_name, version))
 
     if template is not None and getattr(template, "is_template", False):
-        names = {variant_part_name(name, v) for v in variants}
-        for p in Part.list(api, variant_of=template.pk):
-            if p.name not in names:
-                reporter.record("FAIL", "Assembly", f"{p.name} rev {version}",
-                                "variant of the template but not in --variants "
-                                "(would abort with VariantSyncError)")
+        try:
+            check_no_orphan_variants(api, template, name, variants, version)
+        except VariantSyncError as exc:
+            reporter.record("FAIL", "Assembly", f"{template_name} rev {version}",
+                            f"{exc} (would abort with VariantSyncError)")
 
     common, diffs = split_variant_boms(boms)
     # The exact create/update/delete split needs the resolved Part PKs, which
@@ -1239,20 +1282,15 @@ def main_variants(args: argparse.Namespace) -> None:
         template = create_template_part(
             api, assembly_cat, name, version,
             _optional_image(vfile(first, "3D_top-with.png")))
+        # Before creating new variant Parts: an aborted run must not leave
+        # a stray variant behind.
+        check_no_orphan_variants(api, template, name, variants, version)
         variant_parts = {
             v: create_variant_part(
                 api, assembly_cat, template, name, v, version,
                 _optional_image(vfile(v, "3D_top-with.png")))
             for v in variants
         }
-        orphans = _orphan_variants(api, template, list(variant_parts.values()))
-        if orphans:
-            raise VariantSyncError(
-                f"Template '{template.name}' rev {version} has variant Part(s) "
-                f"not in --variants: {', '.join(p.name for p in orphans)}. "
-                "The template's common BOM lines are computed from --variants "
-                "only, so their effective BOM would become wrong. Delete those "
-                "Parts in InvenTree or add the variants back, and re-run.")
     except VariantSyncError as exc:
         print("::error::" + escape_annotation(str(exc)), file=sys.stderr)
         sys.exit(1)
@@ -1297,13 +1335,13 @@ def main_variants(args: argparse.Namespace) -> None:
                   "Parts are NOT reconciled in this run (re-run when fixed)")
     else:
         log.info("Template BOM: PCB + %d common line(s)", len(common))
-        reconcile_bom(api, template, pcb, common, inherited=True)
+        bom_sync = _reconcile_or_stop(api, template, pcb, common, True, collector)
 
     for v in variants:
         vpart = variant_parts[v]
         if bom_sync:
             log.info("Variant %r: %d own line(s) on '%s'", v, len(diffs[v]), vpart.name)
-            reconcile_bom(api, vpart, None, diffs[v], inherited=False)
+            bom_sync = _reconcile_or_stop(api, vpart, None, diffs[v], False, collector)
         try:
             generate_cost_report(api, vpart, boms[v])
         except Exception as exc:

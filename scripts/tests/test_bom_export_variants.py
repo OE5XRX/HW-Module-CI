@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -96,6 +97,9 @@ class FakeInvenTree:
         self.part_creates: list[dict] = []
         self.bom_creates: list[dict] = []
         self.bom_saves: list[tuple] = []
+        self.fail_part_list = False
+        self.fail_bom_list = False
+        self.ignore_filters = False
         self.bom_deletes: list[tuple] = []
         self.component_parts: dict[str, MagicMock] = {}
         self.ensure_calls: list[list] = []
@@ -126,6 +130,12 @@ class FakeInvenTree:
         return self.add_part(**data)
 
     def part_list(self, api, variant_of=None, **kwargs):
+        if self.fail_part_list:  # like inventree 0.23.1 list()
+            if kwargs.get("raise_error"):
+                raise requests.exceptions.HTTPError("503 Service Unavailable")
+            return []
+        if self.ignore_filters:
+            return list(self.parts)
         return [p for p in self.parts
                 if variant_of is not None and p.variant_of == variant_of]
 
@@ -135,7 +145,11 @@ class FakeInvenTree:
                 return p
         return None
 
-    def bom_list(self, api, part):
+    def bom_list(self, api, part, **kwargs):
+        if self.fail_bom_list:  # like inventree 0.23.1 list()
+            if kwargs.get("raise_error"):
+                raise requests.exceptions.HTTPError("502 Bad Gateway")
+            return []
         # Like InvenTree: a variant's BOM list also contains the inherited
         # lines of its template (their "part" is the template).
         parts = {part}
@@ -795,3 +809,52 @@ def test_dry_run_flags_orphan_variant(fm, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "FMTransceiver 70cm Module" in out and "not in --variants" in out
     assert len(fake.part_creates) == creates
+
+
+
+def test_variant_list_error_aborts_before_changes(fm, monkeypatch, capsys):
+    """inventree's list() returns [] on HTTP errors unless raise_error=True;
+    a failed variant lookup must abort, not look like 'no orphans'."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    snapshot, creates = [dict(b) for b in fake.bom], len(fake.part_creates)
+    fake.fail_part_list = True
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m"))
+    assert exc.value.code == 1
+    assert "Could not list the variants" in capsys.readouterr().err
+    assert fake.bom == snapshot and len(fake.part_creates) == creates
+
+
+def test_orphan_check_runs_before_new_variant_is_created(tmp_path, monkeypatch):
+    """Drop 70cm and add 23cm at the same revision: abort without creating
+    a stray '23cm' Part."""
+    monkeypatch.chdir(tmp_path)
+    boms = dict(FM_BOMS)
+    boms["23cm"] = COMMON + [("U101", "SA868", 1, "C999", "")]
+    out = make_output(tmp_path, "FMTransceiver", boms)
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(out, "2m,70cm"))
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, fake, variant_argv(out, "2m,23cm"))
+    assert not any("23cm" in c["name"] for c in fake.part_creates)
+
+
+def test_orphan_check_post_filters_variant_of(fm, monkeypatch):
+    """A server that ignores the variant_of filter must not cause a false
+    abort (all Parts returned)."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    fake.ignore_filters = True
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))  # no SystemExit
+
+
+def test_bom_list_error_does_not_duplicate_lines(fm, monkeypatch):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    snapshot = [dict(b) for b in fake.bom]
+    fake.fail_bom_list = True
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert exc.value.code == 1
+    assert fake.bom == snapshot
