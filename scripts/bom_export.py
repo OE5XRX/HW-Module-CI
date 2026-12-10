@@ -463,8 +463,10 @@ def create_template_part(
             raise VariantSyncError(
                 f"InvenTree part '{full_name}' rev {version} (pk={existing.pk}) "
                 "exists but is not a template. It was probably created by a "
-                "sync without variants. Refusing to convert it silently: fix it "
-                "in InvenTree (set 'Template' or delete it) and re-run.")
+                "sync without variants. Refusing to convert it silently: delete "
+                "it in InvenTree, or set 'Template' on it, and re-run. On re-run "
+                "its BOM is reconciled to the PCB + lines common to all variants "
+                "(marked inherited); every other line is removed.")
         log.info("Reusing existing template part '%s' rev %s (pk=%s)",
                  full_name, version, existing.pk)
         return existing
@@ -666,6 +668,83 @@ def populate_bom(
 
     if planned_builds > 0:
         _update_min_stock(entries, planned_builds)
+
+
+def _bom_lines(pcb: Part | None, entries: list[BomEntry]) -> dict[tuple[int, str], int]:
+    """Desired BomItems as ``{(sub_part_pk, reference): quantity}``."""
+    lines: dict[tuple[int, str], int] = {}
+    if pcb is not None:
+        lines[(int(pcb.pk), "")] = 1
+    for entry in entries:
+        for inv_part in entry.inventree_part:
+            lines[(int(inv_part.pk), entry.reference or "")] = entry.qty
+    return lines
+
+
+def reconcile_bom(
+    api: InvenTreeAPI,
+    assembly: Part,
+    pcb: Part | None,
+    entries: list[BomEntry],
+    *,
+    inherited: bool,
+) -> None:
+    """Make *assembly*'s own BomItems exactly PCB (optional) + *entries*.
+
+    Variant mode only (template and variant Parts this script manages); the
+    non-variant path keeps the add-only :func:`populate_bom`.  Unlike
+    ``populate_bom`` this also repairs what an earlier run left behind:
+
+    * a matching line with the wrong ``inherited`` flag or quantity is
+      PATCHed (e.g. a legacy ``<P> Module`` that was set to 'Template');
+    * a line that is no longer wanted is deleted (e.g. the intersection
+      shrank because a variant was added at the same revision, or a line
+      moved from a variant to the template);
+    * duplicate lines for the same (sub-part, reference) are deleted.
+
+    Only items whose ``part`` is *assembly* itself are touched: InvenTree's
+    BOM list for a variant also returns the template's inherited lines.
+    Re-running with the same input changes nothing.
+    """
+    desired = _bom_lines(pcb, entries)
+    seen: set[tuple[int, str]] = set()
+    created = updated = deleted = 0
+    for item in BomItem.list(api, part=assembly.pk):
+        if int(getattr(item, "part", assembly.pk)) != int(assembly.pk):
+            continue  # inherited from the template, not ours to change
+        key = (int(item.sub_part), item.reference or "")
+        if key not in desired or key in seen:
+            item.delete()
+            deleted += 1
+            continue
+        seen.add(key)
+        patch_data = {}
+        if bool(getattr(item, "inherited", False)) != inherited:
+            patch_data["inherited"] = inherited
+        try:
+            qty_differs = float(getattr(item, "quantity", desired[key])) != float(desired[key])
+        except (TypeError, ValueError):
+            qty_differs = True
+        if qty_differs:
+            patch_data["quantity"] = desired[key]
+        if patch_data:
+            item.save(patch_data)
+            updated += 1
+    for (sub_part_pk, reference), qty in desired.items():
+        if (sub_part_pk, reference) in seen:
+            continue
+        payload = {
+            "part": assembly.pk,
+            "sub_part": sub_part_pk,
+            "reference": reference,
+            "quantity": qty,
+        }
+        if inherited:
+            payload["inherited"] = True
+        BomItem.create(api, payload)
+        created += 1
+    log.info("BOM of '%s' reconciled: %d created, %d updated, %d deleted",
+             getattr(assembly, "name", assembly.pk), created, updated, deleted)
 
 
 # ---------------------------------------------------------------------------
@@ -1174,12 +1253,12 @@ def main_variants(args: argparse.Namespace) -> None:
 
     common, diffs = split_variant_boms(boms)
     log.info("Template BOM: PCB + %d common line(s)", len(common))
-    populate_bom(api, template, pcb, common, inherited=True)
+    reconcile_bom(api, template, pcb, common, inherited=True)
 
     for v in variants:
         vpart = variant_parts[v]
         log.info("Variant %r: %d own line(s) on '%s'", v, len(diffs[v]), vpart.name)
-        populate_bom(api, vpart, None, diffs[v], inherited=False)
+        reconcile_bom(api, vpart, None, diffs[v], inherited=False)
         try:
             generate_cost_report(api, vpart, boms[v])
         except Exception as exc:

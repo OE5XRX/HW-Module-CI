@@ -95,6 +95,8 @@ class FakeInvenTree:
         self.bom: list[dict] = []
         self.part_creates: list[dict] = []
         self.bom_creates: list[dict] = []
+        self.bom_saves: list[tuple] = []
+        self.bom_deletes: list[tuple] = []
         self.component_parts: dict[str, MagicMock] = {}
         self.ensure_calls: list[list] = []
         self.min_stock_calls: list[tuple[list, int]] = []
@@ -130,8 +132,30 @@ class FakeInvenTree:
         return None
 
     def bom_list(self, api, part):
-        return [SimpleNamespace(sub_part=b["sub_part"], reference=b["reference"])
-                for b in self.bom if b["part"] == part]
+        # Like InvenTree: a variant's BOM list also contains the inherited
+        # lines of its template (their "part" is the template).
+        parts = {part}
+        owner = next((p for p in self.parts if p.pk == part), None)
+        template_pk = getattr(owner, "variant_of", None) if owner is not None else None
+        result = []
+        for b in self.bom:
+            if b["part"] in parts or (b["part"] == template_pk and b.get("inherited")):
+                result.append(self._bom_obj(b))
+        return result
+
+    def _bom_obj(self, b):
+        def save(data):
+            self.bom_saves.append((b["sub_part"], b["reference"], dict(data)))
+            b.update(data)
+
+        def delete():
+            self.bom_deletes.append((b["part"], b["sub_part"], b["reference"]))
+            self.bom.remove(b)
+
+        return SimpleNamespace(
+            pk=id(b), part=b["part"], sub_part=b["sub_part"], reference=b["reference"],
+            quantity=b["quantity"], inherited=b.get("inherited", False),
+            save=save, delete=delete)
 
     def bom_create(self, api, data):
         self.bom_creates.append(dict(data))
@@ -389,6 +413,7 @@ def test_rerun_is_idempotent(fm, monkeypatch):
     run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
     assert len(fake.part_creates) == parts_before
     assert len(fake.bom_creates) == bom_before
+    assert fake.bom_saves == [] and fake.bom_deletes == []
 
 
 def test_existing_non_template_module_fails(fm, monkeypatch, capsys):
@@ -621,3 +646,104 @@ def test_invalid_variants_annotation_escaped(fm, monkeypatch, capsys):
     err = [l for l in capsys.readouterr().err.splitlines() if l.startswith("::")]
     assert len(err) == 1 and err[0].startswith("::error::")
     assert "%0A" in err[0] and "%25" in err[0]
+
+
+def _lines(fake, part):
+    """Own BomItems of *part* as {(sub_part_name, reference): inherited}."""
+    names = {p.pk: p.name for p in [*fake.parts, *fake.component_parts.values()]}
+    return {(names[b["sub_part"]], b["reference"]): bool(b.get("inherited", False))
+            for b in fake.items_for(part)}
+
+
+def test_legacy_module_set_to_template_is_reconciled(fm, monkeypatch):
+    """Recovery path of the VariantSyncError message: a legacy non-variant
+    'FMTransceiver Module' (non-inherited PCB + 2m BOM) is set to Template
+    by hand. The next sync must mark the PCB + common lines inherited and
+    drop the variant-specific ones, so both variants inherit correctly."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))  # creates parts
+    template = fake.by_name("FMTransceiver Module")
+    pcb = fake.by_name("FMTransceiver PCB")
+    # Rewrite the template BOM into the legacy shape: everything of 2m,
+    # nothing inherited, plus a stale line and a duplicate.
+    sa818v = fake.component_parts["C3001504"]
+    fake.bom = [b for b in fake.bom if b["part"] != template.pk]
+    for sub, ref in [(pcb.pk, ""), (fake.component_parts["C1525"].pk, "C1"),
+                     (fake.component_parts["C17414"].pk, "R1"), (sa818v.pk, "U101"),
+                     (fake.component_parts["C1525"].pk, "C1")]:
+        fake.bom.append({"part": template.pk, "sub_part": sub, "reference": ref, "quantity": 1})
+    fake.bom_saves.clear()
+    fake.bom_deletes.clear()
+
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert _lines(fake, template) == {
+        ("FMTransceiver PCB", ""): True, ("C1525", "C1"): True, ("C17414", "R1"): True}
+    assert sorted(d[2] for d in fake.bom_deletes) == ["C1", "U101"]  # duplicate + stale
+    # Each variant: inherited lines + own lines == its full BOM
+    for v, own in (("2m", {"C3001504", "139-LFCN-180"}), ("70cm", {"C3001505", "139-LFCN-490"})):
+        vp = fake.by_name(f"FMTransceiver {v} Module")
+        assert {k[0] for k, inh in _lines(fake, vp).items()} == own
+        assert not any(_lines(fake, vp).values())
+
+
+def test_variant_added_at_same_revision_reconciles(fm, monkeypatch):
+    """'2m' alone first (template = whole 2m BOM), then '2m,70cm' at the same
+    revision: U101/FL101 of 2m must leave the template and move to the 2m
+    variant, otherwise 70cm would inherit SA818V + LFCN-180."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m"))
+    template = fake.by_name("FMTransceiver Module")
+    v2m = fake.by_name("FMTransceiver 2m Module")
+    assert {k[0] for k in _lines(fake, template)} == {
+        "FMTransceiver PCB", "C1525", "C17414", "C3001504", "139-LFCN-180"}
+    assert _lines(fake, v2m) == {}
+
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert _lines(fake, template) == {
+        ("FMTransceiver PCB", ""): True, ("C1525", "C1"): True, ("C17414", "R1"): True}
+    assert {k[0] for k in _lines(fake, v2m)} == {"C3001504", "139-LFCN-180"}
+    v70 = fake.by_name("FMTransceiver 70cm Module")
+    assert {k[0] for k in _lines(fake, v70)} == {"C3001505", "139-LFCN-490"}
+
+    # And back to '2m' only: the 2m variant's own lines move to the template
+    run_main(monkeypatch, fake, variant_argv(fm, "2m"))
+    assert {k[0] for k in _lines(fake, template)} == {
+        "FMTransceiver PCB", "C1525", "C17414", "C3001504", "139-LFCN-180"}
+    assert _lines(fake, v2m) == {}
+
+    # Idempotent from here on
+    saves, deletes, creates = len(fake.bom_saves), len(fake.bom_deletes), len(fake.bom_creates)
+    run_main(monkeypatch, fake, variant_argv(fm, "2m"))
+    assert (len(fake.bom_saves), len(fake.bom_deletes), len(fake.bom_creates)) == \
+        (saves, deletes, creates)
+
+
+def test_reconcile_never_touches_inherited_template_lines(monkeypatch):
+    """A variant's BOM list includes its template's inherited lines; the
+    variant reconcile must not delete them."""
+    from bom_export import reconcile_bom
+
+    fake = FakeInvenTree()
+    template = fake.add_part(name="T", is_template=True)
+    variant = fake.add_part(name="V", variant_of=template.pk)
+    fake.bom.append({"part": template.pk, "sub_part": 1, "reference": "C1",
+                     "quantity": 1, "inherited": True})
+    with patch("bom_export.BomItem") as BI:
+        BI.list.side_effect = fake.bom_list
+        BI.create.side_effect = fake.bom_create
+        reconcile_bom(MagicMock(), variant, None, [], inherited=False)
+    assert fake.bom_deletes == [] and len(fake.bom) == 1
+
+
+def test_reconcile_fixes_quantity(monkeypatch):
+    from bom_export import reconcile_bom
+
+    fake = FakeInvenTree()
+    asm = fake.add_part(name="A")
+    fake.bom.append({"part": asm.pk, "sub_part": 7, "reference": "R1", "quantity": 1})
+    entry = SimpleNamespace(reference="R1", qty=3, inventree_part=[MagicMock(pk=7)])
+    with patch("bom_export.BomItem") as BI:
+        BI.list.side_effect = fake.bom_list
+        BI.create.side_effect = fake.bom_create
+        reconcile_bom(MagicMock(), asm, None, [entry], inherited=False)
+    assert fake.bom_saves == [(7, "R1", {"quantity": 3})] and fake.bom_creates == []
