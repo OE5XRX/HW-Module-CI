@@ -858,3 +858,23 @@ def test_bom_list_error_does_not_duplicate_lines(fm, monkeypatch):
         run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
     assert exc.value.code == 1
     assert fake.bom == snapshot
+
+
+@pytest.mark.parametrize("content, ok", [
+    ("", False),                                   # zero-byte (failed export)
+    ("Row,Description\n1,x\n", False),             # truncated / wrong header
+    (_csv([]), True),                              # header-only: all parts DNP
+])
+def test_variant_bom_csv_validated(fm, monkeypatch, capsys, content, ok):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    snapshot = [dict(b) for b in fake.bom]
+    (fm / "70cm" / "FMTransceiver-70cm-bom.csv").write_text(content)
+    if ok:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+        return
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert exc.value.code == 1
+    assert "not a KiBot BOM CSV" in capsys.readouterr().err
+    assert fake.bom == snapshot

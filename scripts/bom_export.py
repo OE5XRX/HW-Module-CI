@@ -26,10 +26,9 @@ import logging
 import re
 import sys
 from pathlib import Path
-
-import requests
 from typing import Optional
 
+import requests
 from inventree.api import InvenTreeAPI
 from inventree.company import Company, SupplierPart
 from inventree.part import BomItem, Part, PartCategory
@@ -1091,13 +1090,43 @@ def _optional_image(path: Path) -> Optional[str]:
     return None
 
 
+BOM_CSV_COLUMNS = ("References", "Quantity Per PCB", "Part", "Value", "Footprint", "LCSC", "MOUSER")
+
+
+def _bom_csv_problem(csv_path: Path) -> Optional[str]:
+    """Why *csv_path* is not a usable KiBot BOM, or None.
+
+    A header-only file is valid (every part DNP); a zero-byte or truncated
+    file is not, because reconcile_bom would read it as "empty BOM" and
+    delete every line (the InvenTree step runs even after a failed export).
+    """
+    try:
+        with open(csv_path, newline="") as fh:
+            header = next(csv.reader(fh), None)
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        return f"unreadable ({exc})"
+    if not header:
+        return "empty file (no CSV header)"
+    missing = [c for c in BOM_CSV_COLUMNS if c not in header]
+    if missing:
+        return f"missing column(s) {', '.join(missing)}"
+    return None
+
+
 def _load_variant_boms(output_dir: str, name: str, variants: list[str]) -> dict[str, list[BomEntry]]:
-    """Load every variant's BOM CSV.  A missing CSV aborts (exit 1)."""
+    """Load every variant's BOM CSV.  A missing or malformed CSV aborts
+    (exit 1) before anything is changed in InvenTree."""
     boms: dict[str, list[BomEntry]] = {}
     for v in variants:
         csv_path = _variant_file(output_dir, name, v, "bom.csv")
         if not csv_path.is_file():
             print("::error::" + escape_annotation(f"BOM for variant {v!r} not found: {csv_path}"), file=sys.stderr)
+            sys.exit(1)
+        problem = _bom_csv_problem(csv_path)
+        if problem:
+            print("::error::" + escape_annotation(
+                f"BOM for variant {v!r} is not a KiBot BOM CSV: {csv_path}: {problem}"),
+                file=sys.stderr)
             sys.exit(1)
         boms[v] = load_bom(str(csv_path))
     return boms
