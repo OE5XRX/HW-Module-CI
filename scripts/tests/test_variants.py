@@ -68,6 +68,7 @@ def test_rejects_empty_entries(raw):
 
 @pytest.mark.parametrize("name", [
     "a;b", "a$b", "a:b", "a\"b", "a'b", "a*b", "a\\b", ".hidden", "-x", "ä",
+    "_proto",  # Jekyll would drop a _-prefixed folder from the website
 ])
 def test_rejects_unsafe_characters(name):
     with pytest.raises(VariantError, match=re.escape(name)):

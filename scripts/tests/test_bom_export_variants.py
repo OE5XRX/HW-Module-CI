@@ -390,13 +390,15 @@ def test_rerun_is_idempotent(fm, monkeypatch):
     assert len(fake.bom_creates) == bom_before
 
 
-def test_existing_non_template_module_fails(fm, monkeypatch, caplog):
+def test_existing_non_template_module_fails(fm, monkeypatch, capsys):
     fake = FakeInvenTree()
     fake.add_part(name="FMTransceiver Module", revision="1.0", is_template=False)
     with pytest.raises(SystemExit) as exc:
         run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
     assert exc.value.code == 1
-    assert "not a template" in caplog.text
+    err = capsys.readouterr().err
+    # GitHub annotation must start the line (not "ERROR: ::error::")
+    assert any(l.startswith("::error::") and "not a template" in l for l in err.splitlines())
     created = [c["name"] for c in fake.part_creates]
     assert not any("2m" in n or "70cm" in n for n in created)
     assert "FMTransceiver PCB" not in created
@@ -440,24 +442,28 @@ def test_stencil_per_variant_when_paste_differs(tmp_path, monkeypatch):
     assert fake.items_for(fake.by_name("DeviceTester Slot Module")) == []
 
 
-def test_unknown_variant_rejected_against_project_file(fm, monkeypatch, caplog):
+def test_unknown_variant_rejected_against_project_file(fm, monkeypatch, capsys):
     (Path.cwd() / "FMTransceiver.kicad_pro").write_text(
         '{"schematic": {"variants": [{"name": "2m"}, {"name": "70cm"}]}}')
     fake = FakeInvenTree()
     with pytest.raises(SystemExit) as exc:
         run_main(monkeypatch, fake, variant_argv(fm, "2m,70m"))
     assert exc.value.code == 1
-    assert "70m" in caplog.text
+    err = capsys.readouterr().err
+    # GitHub annotation must start the line (not "ERROR: ::error::")
+    assert any(l.startswith("::error::") and "70m" in l for l in err.splitlines())
     assert fake.part_creates == []
 
 
-def test_missing_variant_csv_fails(fm, monkeypatch, caplog):
+def test_missing_variant_csv_fails(fm, monkeypatch, capsys):
     (fm / "70cm" / "FMTransceiver-70cm-bom.csv").unlink()
     fake = FakeInvenTree()
     with pytest.raises(SystemExit) as exc:
         run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
     assert exc.value.code == 1
-    assert "FMTransceiver-70cm-bom.csv" in caplog.text
+    err = capsys.readouterr().err
+    # GitHub annotation must start the line (not "ERROR: ::error::")
+    assert any(l.startswith("::error::") and "FMTransceiver-70cm-bom.csv" in l for l in err.splitlines())
     assert fake.part_creates == []
 
 
@@ -556,3 +562,17 @@ def test_empty_variants_uses_legacy_path(tmp_path, monkeypatch):
 def test_bom_key_import_sanity():
     # bom_export re-uses the shared key; guard against accidental divergence
     assert bom_export.bom_key is bom_key
+
+
+def test_attach_kibot_outputs_skips_none_targets(tmp_path):
+    """Variant mode passes pcb/stencil=None for all but the first folder."""
+    from inventree_sync.attachments import attach_kibot_outputs
+
+    for name in ("P-3D.step", "P-3D_top.png", "P-stencil_top.svg",
+                 "P-schematic.pdf", "P-bom.csv"):
+        (tmp_path / name).write_text("x")
+    assembly = MagicMock(pk=2)
+    assembly.getAttachments.return_value = []
+    attach_kibot_outputs(MagicMock(), None, assembly, None, tmp_path)
+    uploaded = sorted(Path(c.args[0]).name for c in assembly.uploadAttachment.call_args_list)
+    assert uploaded == ["P-bom.csv", "P-schematic.pdf"]

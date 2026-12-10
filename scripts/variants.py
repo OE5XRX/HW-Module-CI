@@ -27,7 +27,8 @@ DEFAULT = "default"
 
 # Archive folders are v<N>/ — a variant folder must never shadow them.
 _ARCHIVE_RE = re.compile(r"^v[0-9]")
-_SAFE_RE = re.compile(r"^[A-Za-z0-9_+][A-Za-z0-9._+-]*$")
+# No leading "_": Jekyll skips _-prefixed folders on oe5xrx.org.
+_SAFE_RE = re.compile(r"^[A-Za-z0-9+][A-Za-z0-9._+-]*$")
 
 
 class VariantError(ValueError):
@@ -49,7 +50,7 @@ def _check_name(name: str, seen: set[str], available: list[str]) -> None:
     if not _SAFE_RE.match(name):
         raise VariantError(
             f"Variant name '{name}' contains unsafe characters "
-            "(allowed: A-Z a-z 0-9 . _ + -, not starting with '.' or '-')"
+            "(allowed: A-Z a-z 0-9 . _ + -, not starting with '.', '-' or '_')"
         )
     if _ARCHIVE_RE.match(name):
         raise VariantError(

@@ -938,7 +938,8 @@ def _validate_variants(raw: str, name: str, project_file: Optional[str]) -> list
             available = [v.strip() for v in raw.split(",")]
         return parse_variants(raw, available)
     except (VariantError, ValueError, KeyError) as exc:
-        log.error("::error::Invalid --variants %r: %s", raw, exc)
+        # print, not log: the "ERROR: " log prefix would hide the annotation.
+        print(f"::error::Invalid --variants {raw!r}: {exc}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -961,7 +962,7 @@ def _load_variant_boms(output_dir: str, name: str, variants: list[str]) -> dict[
     for v in variants:
         csv_path = _variant_file(output_dir, name, v, "bom.csv")
         if not csv_path.is_file():
-            log.error("::error::BOM for variant %r not found: %s", v, csv_path)
+            print(f"::error::BOM for variant {v!r} not found: {csv_path}", file=sys.stderr)
             sys.exit(1)
         boms[v] = load_bom(str(csv_path))
     return boms
@@ -1117,7 +1118,7 @@ def main_variants(args: argparse.Namespace) -> None:
             for v in variants
         }
     except VariantSyncError as exc:
-        log.error("::error::%s", exc)
+        print(f"::error::{exc}", file=sys.stderr)
         sys.exit(1)
 
     _match_variant_entries(api, boms, category_map, collector=collector)
