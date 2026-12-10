@@ -862,7 +862,7 @@ def test_bom_list_error_does_not_duplicate_lines(fm, monkeypatch):
 
 @pytest.mark.parametrize("content, ok", [
     ("", False),                                   # zero-byte (failed export)
-    ("Row,Description\n1,x\n", False),             # truncated / wrong header
+    ("Row,Description\n1,x\n", False),             # header-less / foreign CSV
     (_csv([]), True),                              # header-only: all parts DNP
 ])
 def test_variant_bom_csv_validated(fm, monkeypatch, capsys, content, ok):
@@ -872,6 +872,12 @@ def test_variant_bom_csv_validated(fm, monkeypatch, capsys, content, ok):
     (fm / "70cm" / "FMTransceiver-70cm-bom.csv").write_text(content)
     if ok:
         run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+        # All parts DNP in 70cm: nothing is common any more, so the template
+        # keeps only the PCB and 70cm owns no lines.
+        assert {k[0] for k in _lines(fake, fake.by_name("FMTransceiver Module"))} == \
+            {"FMTransceiver PCB"}
+        assert _lines(fake, fake.by_name("FMTransceiver 70cm Module")) == {}
+        assert fake.bom != snapshot
         return
     with pytest.raises(SystemExit) as exc:
         run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))

@@ -1096,9 +1096,10 @@ BOM_CSV_COLUMNS = ("References", "Quantity Per PCB", "Part", "Value", "Footprint
 def _bom_csv_problem(csv_path: Path) -> Optional[str]:
     """Why *csv_path* is not a usable KiBot BOM, or None.
 
-    A header-only file is valid (every part DNP); a zero-byte or truncated
-    file is not, because reconcile_bom would read it as "empty BOM" and
-    delete every line (the InvenTree step runs even after a failed export).
+    A header-only file is valid (every part DNP); a zero-byte file or one
+    without the KiBot BOM header is not, because reconcile_bom would read it
+    as "empty BOM" and delete every line (the InvenTree step runs even after
+    a failed export).  Only the header is checked, not the rows.
     """
     try:
         with open(csv_path, newline="") as fh:
