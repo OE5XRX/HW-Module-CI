@@ -16,6 +16,7 @@ from variants import (  # noqa: E402
     file_stem,
     load_project_variants,
     parse_variants,
+    rename_outputs,
 )
 
 SCRIPT = Path(__file__).resolve().parents[1] / "variants.py"
@@ -141,3 +142,53 @@ def test_cli_empty_variants_prints_nothing(tmp_path):
     r = _run_cli(tmp_path, "   ")
     assert r.returncode == 0, r.stderr
     assert r.stdout == ""
+
+
+# ---------------------------------------------------------------------------
+# rename_outputs (export-production action, per-variant file names)
+# ---------------------------------------------------------------------------
+
+KIBOT_FILES = [
+    "FMTransceiver-bom.csv", "FMTransceiver-3D_top-with.png",
+    "FMTransceiver-3D.step", "FMTransceiver-stencil_top.svg",
+    "JLCPCB/FMTransceiver_bom_jlc.csv", "JLCPCB/FMTransceiver_cpl_jlc.csv",
+    "JLCPCB/FMTransceiver-_JLCPCB_compress.zip",
+]
+
+
+def _tree(root, files):
+    for f in files:
+        (root / f).parent.mkdir(parents=True, exist_ok=True)
+        (root / f).write_text(f)
+
+
+def _files(root):
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+
+def test_rename_outputs_inserts_variant(tmp_path):
+    _tree(tmp_path, KIBOT_FILES + ["FMTransceiverX.txt", "other.txt"])
+    rename_outputs(tmp_path, "FMTransceiver", "2m")
+    assert _files(tmp_path) == sorted([
+        "FMTransceiver-2m-bom.csv", "FMTransceiver-2m-3D_top-with.png",
+        "FMTransceiver-2m-3D.step", "FMTransceiver-2m-stencil_top.svg",
+        "JLCPCB/FMTransceiver-2m_bom_jlc.csv", "JLCPCB/FMTransceiver-2m_cpl_jlc.csv",
+        "JLCPCB/FMTransceiver-2m-_JLCPCB_compress.zip",
+        "FMTransceiverX.txt", "other.txt",   # not KiBot outputs of <P>
+    ])
+    assert (tmp_path / "FMTransceiver-2m-bom.csv").read_text() == "FMTransceiver-bom.csv"
+
+
+def test_rename_outputs_default_untouched(tmp_path):
+    _tree(tmp_path, KIBOT_FILES)
+    assert rename_outputs(tmp_path, "FMTransceiver", "default") == []
+    assert _files(tmp_path) == sorted(KIBOT_FILES)
+
+
+def test_cli_rename(tmp_path):
+    _tree(tmp_path / "out", ["P-bom.csv"])
+    r = subprocess.run([sys.executable, str(SCRIPT), "--project", "P.kicad_pro",
+                        "--rename-dir", str(tmp_path / "out"), "--variant", "Slot"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert _files(tmp_path / "out") == ["P-Slot-bom.csv"]

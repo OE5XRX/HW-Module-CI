@@ -339,10 +339,11 @@ def test_template_and_variants_created(fm, monkeypatch):
     fake.by_name("FMTransceiver 70cm Module").uploadImage.assert_called_once_with(
         str(fm / "70cm" / "FMTransceiver-70cm-3D_top-with.png"))
 
-    # Cost report + min stock per variant with the FULL variant BOM
+    # Cost report per variant with the FULL variant BOM; min stock in ONE
+    # call over all variants, one entry per Part (C1, R1, 2x U101, 2x FL101)
     assert [(n, len(e)) for n, e in fake.cost_calls] == [
         ("FMTransceiver 2m Module", 4), ("FMTransceiver 70cm Module", 4)]
-    assert [(len(e), n) for e, n in fake.min_stock_calls] == [(4, 10), (4, 10)]
+    assert [(len(e), n) for e, n in fake.min_stock_calls] == [(6, 10)]
 
     # Attachments: PCB only from first folder, each variant its own folder
     assert len(fake.attach_calls) == 2
@@ -576,3 +577,28 @@ def test_attach_kibot_outputs_skips_none_targets(tmp_path):
     attach_kibot_outputs(MagicMock(), None, assembly, None, tmp_path)
     uploaded = sorted(Path(c.args[0]).name for c in assembly.uploadAttachment.call_args_list)
     assert uploaded == ["P-bom.csv", "P-schematic.pdf"]
+
+
+def test_min_stock_max_wins_across_regrouped_variants():
+    """Same InvenTree Part on differently grouped lines (separate Part
+    objects after matching): the highest need over all variants is saved,
+    and a later variant never overwrites it with a lower value."""
+    from bom_export import _max_need_entries, _update_min_stock
+    from inventree_sync.models import BomEntry
+
+    saved: list[tuple[str, int]] = []
+
+    def part(label):
+        p = MagicMock(pk=42, minimum_stock=0)
+        p.save.side_effect = lambda d: saved.append((label, d["minimum_stock"]))
+        return p
+
+    default_part, slot_part = part("default"), part("Slot")
+    boms = {
+        "default": [BomEntry("R201 R202 R301 R302", 4, "R", "5k1", "R_0805",
+                             inventree_part=[default_part])],
+        "Slot": [BomEntry("R301 R302", 2, "R", "5k1", "R_0805",
+                          inventree_part=[slot_part])],
+    }
+    _update_min_stock(_max_need_entries(boms), 10)
+    assert saved == [("default", 40)]

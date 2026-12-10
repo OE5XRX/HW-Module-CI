@@ -20,6 +20,8 @@ Required environment variables:
 
 import argparse
 import csv
+import dataclasses
+import hashlib
 import logging
 import re
 import sys
@@ -535,7 +537,7 @@ def stencils_identical(paths: list[Path]) -> bool:
     A missing file counts as "not identical" (falls back to one stencil per
     variant, which is never wrong, only more parts).
     """
-    normalised: set[str] = set()
+    first: Optional[str] = None
     for path in paths:
         try:
             text = Path(path).read_text(encoding="utf-8")
@@ -543,8 +545,12 @@ def stencils_identical(paths: list[Path]) -> bool:
             log.warning("Cannot read stencil %s (%s); treating stencils as different",
                         path, exc)
             return False
-        normalised.add(_SVG_DATE_RE.sub("date", text))
-    return len(normalised) <= 1
+        digest = hashlib.sha256(_SVG_DATE_RE.sub("date", text).encode()).hexdigest()
+        if first is None:
+            first = digest
+        elif digest != first:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1004,6 +1010,19 @@ def _match_variant_entries(
                 e.inventree_part = list(rep.inventree_part)
 
 
+def _max_need_entries(boms: dict[str, list[BomEntry]]) -> list[BomEntry]:
+    """One entry per InvenTree Part pk carrying its highest qty over all
+    variants (the full variant BOMs), for a single ``_update_min_stock``."""
+    best: dict[int, BomEntry] = {}
+    for entries in boms.values():
+        for e in entries:
+            for inv_part in e.inventree_part:
+                pk = int(inv_part.pk)
+                if pk not in best or e.qty > best[pk].qty:
+                    best[pk] = dataclasses.replace(e, inventree_part=[inv_part])
+    return list(best.values())
+
+
 def _record_existing(
     reporter: DryRunReporter, category: str, full_name: str, version: str, existing,
 ) -> None:
@@ -1159,13 +1178,16 @@ def main_variants(args: argparse.Namespace) -> None:
         vpart = variant_parts[v]
         log.info("Variant %r: %d own line(s) on '%s'", v, len(diffs[v]), vpart.name)
         populate_bom(api, vpart, None, diffs[v], inherited=False)
-        if args.planned_builds > 0:
-            # Full variant BOM (inherited + own lines); max wins per Part.
-            _update_min_stock(boms[v], args.planned_builds)
         try:
             generate_cost_report(api, vpart, boms[v])
         except Exception as exc:
             log.warning("Cost-report generation failed for %s: %s", vpart.name, exc)
+
+    if args.planned_builds > 0:
+        # One pass over all variants (max wins per Part). Per-variant calls
+        # would let a later variant's stale Part object overwrite a higher
+        # value saved for an earlier one.
+        _update_min_stock(_max_need_entries(boms), args.planned_builds)
 
     # Attachments: PCB files once (first folder), each variant its own
     # schematic/BOM/iBOM, the stencil files once per stencil Part.

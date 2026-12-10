@@ -133,16 +133,13 @@ runs:
       run: |
         set -euo pipefail
         mapfile -t variants <<< "${VARIANTS}"
+        # KiBot names every output <P>-…/<P>_… (JLCPCB/<P>_bom_jlc.csv);
+        # insert the variant after the project name (default stays <P>-…).
         for v in "${variants[@]}"; do
-          [ "$v" = default ] && continue
-          # Every KiBot output starts with the project name (%f), followed
-          # by "-" or "_" (JLCPCB/<P>_bom_jlc.csv). Insert the variant after
-          # it, inside output/<v>/ and output/<v>/JLCPCB/.
-          while IFS= read -r -d '' f; do
-            dir="${f%/*}"
-            base="${f##*/}"
-            mv -- "$f" "${dir}/${PROJECT}-${v}${base#"${PROJECT}"}"
-          done < <(find "output/${v}" -type f -name "${PROJECT}[-_.]*" -print0)
+          python3 _ci/scripts/variants.py \
+            --project "${PROJECT}.kicad_pro" \
+            --rename-dir "output/${v}" \
+            --variant "${v}"
         done
 
     - name: Generate stencil PNG from KiBot SVG

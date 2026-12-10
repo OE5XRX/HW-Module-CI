@@ -14,6 +14,11 @@ CLI:
 
 prints one variant per line on stdout (nothing for an empty list). On a
 validation error it exits 1 with a `::error::` annotation on stderr.
+
+  python3 scripts/variants.py --project <P>.kicad_pro \
+      --rename-dir output/<variant> --variant <variant>
+
+renames the KiBot outputs of one variant folder to <P>-<variant>-<suffix>.
 """
 from __future__ import annotations
 
@@ -96,13 +101,45 @@ def file_stem(project: str, variant: str) -> str:
     return project if variant == DEFAULT else f"{project}-{variant}"
 
 
+def rename_outputs(variant_dir: Path, project: str, variant: str) -> list[Path]:
+    """Rename KiBot outputs in *variant_dir* (recursively) to ``file_stem``.
+
+    KiBot names every output ``<P>`` + ``-``/``_``/``.`` + suffix
+    (``<P>-bom.csv``, ``JLCPCB/<P>_bom_jlc.csv``). The project prefix is
+    replaced by ``<P>-<variant>``; ``default`` and other files stay as they
+    are. Returns the new paths.
+    """
+    stem = file_stem(project, variant)
+    if stem == project:
+        return []
+    renamed: list[Path] = []
+    for f in sorted(p for p in Path(variant_dir).rglob("*") if p.is_file()):
+        rest = f.name[len(project):]
+        if f.name.startswith(project) and rest[:1] in ("-", "_", "."):
+            target = f.with_name(stem + rest)
+            f.rename(target)
+            renamed.append(target)
+    return renamed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     parser.add_argument("--project", required=True, type=Path,
                         help="path to the <P>.kicad_pro file")
     parser.add_argument("--variants", default="",
                         help="comma-separated variant names")
+    parser.add_argument("--rename-dir", type=Path, default=None,
+                        help="rename the KiBot outputs in this folder to "
+                             "<P>-<variant>-<suffix> (needs --variant)")
+    parser.add_argument("--variant", default=None,
+                        help="variant name for --rename-dir")
     args = parser.parse_args(argv)
+    if args.rename_dir is not None:
+        if not args.variant:
+            parser.error("--rename-dir requires --variant")
+        for target in rename_outputs(args.rename_dir, args.project.stem, args.variant):
+            print(target)
+        return 0
     try:
         variants = parse_variants(args.variants,
                                   load_project_variants(args.project))
