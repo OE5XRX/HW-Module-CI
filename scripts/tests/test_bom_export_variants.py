@@ -611,3 +611,13 @@ def test_stencils_identical_non_utf8_counts_as_different(tmp_path):
     a.write_text("<svg/>")
     b.write_bytes(b"\xff\xfe<svg/>")
     assert stencils_identical([a, b]) is False
+
+
+def test_invalid_variants_annotation_escaped(fm, monkeypatch, capsys):
+    (Path.cwd() / "FMTransceiver.kicad_pro").write_text(
+        '{"schematic": {"variants": [{"name": "2m"}]}}')
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, FakeInvenTree(), variant_argv(fm, "2m,7%0\n::warning::x"))
+    err = [l for l in capsys.readouterr().err.splitlines() if l.startswith("::")]
+    assert len(err) == 1 and err[0].startswith("::error::")
+    assert "%0A" in err[0] and "%25" in err[0]

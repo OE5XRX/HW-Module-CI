@@ -39,7 +39,9 @@ from inventree_sync.client import ensure_related_parts, find_part_by_name_and_re
 from inventree_sync.cost_report import generate_cost_report
 from inventree_sync.dry_run import DryRunReporter
 from inventree_sync.variants_bom import bom_key, split_variant_boms
-from variants import DEFAULT, VariantError, file_stem, load_project_variants, parse_variants
+from variants import (
+    DEFAULT, VariantError, escape_annotation, file_stem, load_project_variants, parse_variants,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
@@ -945,7 +947,7 @@ def _validate_variants(raw: str, name: str, project_file: Optional[str]) -> list
         return parse_variants(raw, available)
     except (VariantError, ValueError, KeyError) as exc:
         # print, not log: the "ERROR: " log prefix would hide the annotation.
-        print(f"::error::Invalid --variants {raw!r}: {exc}", file=sys.stderr)
+        print("::error::" + escape_annotation(f"Invalid --variants {raw!r}: {exc}"), file=sys.stderr)
         sys.exit(1)
 
 
@@ -968,7 +970,7 @@ def _load_variant_boms(output_dir: str, name: str, variants: list[str]) -> dict[
     for v in variants:
         csv_path = _variant_file(output_dir, name, v, "bom.csv")
         if not csv_path.is_file():
-            print(f"::error::BOM for variant {v!r} not found: {csv_path}", file=sys.stderr)
+            print("::error::" + escape_annotation(f"BOM for variant {v!r} not found: {csv_path}"), file=sys.stderr)
             sys.exit(1)
         boms[v] = load_bom(str(csv_path))
     return boms
@@ -1137,7 +1139,7 @@ def main_variants(args: argparse.Namespace) -> None:
             for v in variants
         }
     except VariantSyncError as exc:
-        print(f"::error::{exc}", file=sys.stderr)
+        print("::error::" + escape_annotation(str(exc)), file=sys.stderr)
         sys.exit(1)
 
     _match_variant_entries(api, boms, category_map, collector=collector)

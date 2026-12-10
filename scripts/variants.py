@@ -122,7 +122,7 @@ def rename_outputs(variant_dir: Path, project: str, variant: str) -> list[Path]:
     return renamed
 
 
-def _escape_annotation(text: str) -> str:
+def escape_annotation(text: str) -> str:
     """Escape a GitHub workflow-command message (``%``, CR, LF), so a name
     with an embedded newline cannot start a second workflow command."""
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         variants = parse_variants(args.variants,
                                   load_project_variants(args.project))
     except VariantError as exc:
-        print(f"::error::{_escape_annotation(str(exc))}", file=sys.stderr)
+        print(f"::error::{escape_annotation(str(exc))}", file=sys.stderr)
         return 1
     for v in variants:
         print(v)
