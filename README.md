@@ -83,6 +83,25 @@ jobs:
     secrets: inherit
 ```
 
+### Design variants (optional)
+
+Modules with KiCad-10 design variants opt in with one input in **both** wrappers (`create-debug-docs.yaml` and `create-release-docs.yaml`):
+
+```yaml
+jobs:
+  build:
+    uses: OE5XRX/HW-Module-CI/.github/workflows/create-release-docs.yaml@main
+    secrets: inherit
+    with:
+      variants: "2m,70cm"        # or "default,Slot"; "default" = KiCad base design
+```
+
+- Without `variants` everything stays flat and unchanged (`<P>-bom.csv`, …).
+- With `variants` every listed variant is exported in full into `<variant>/`: `2m/<P>-2m-bom.csv`, `2m/JLCPCB/<P>-2m_bom_jlc.csv`, …; `default/<P>-bom.csv` for the base. Link them from `doc/index.md` with the variant path, e.g. `[BOM](2m/{{ site.data.project.name }}-2m-bom.html)`.
+- Names must exist in the `.kicad_pro` (except `default`), use only `A-Z a-z 0-9 . _ + -`, and must not start with `v<digit>` (major-archive folders). Anything else fails the run before KiBot starts.
+- InvenTree: one shared `<P> PCB`, a template `<P> Module` with the BOM lines common to all variants (inherited) and one `<P> <variant> Module` (`<P> Module (default)`) per variant with its own lines.
+- Background and KiBot workaround: `docs/superpowers/specs/2026-12-10-design-variants-design.md`, `docs/superpowers/specs/2026-12-10-variants-spike.md`.
+
 ### `.github/workflows/auto-release.yaml`
 
 ```yaml
@@ -115,6 +134,7 @@ The release workflow expects these secrets to be available org-wide:
 ```
 .github/
   actions/setup/action.yml         # Dual-checkout + project detection + Jekyll staging
+  actions/export-production/action.yml  # KiBot production export, flat or per design variant
   workflows/
     kibot-check.yaml               # ERC + DRC preflight
     create-debug-docs.yaml         # On push to main → publish to gh-pages of caller
@@ -132,7 +152,9 @@ scripts/
   archive_previous_major.py        # Snapshot /<repo>/ to v<old-major>/ on Major bumps
   bom_export.py                    # Push BOM to InvenTree on release
   compute_next_version.py          # Decide next semver tag for Auto-Release
+  kibot_variant_run.py             # KiBot launcher with the KiCad-variant workaround
   make_stencil_image.py            # Post-process KiBot SVG → stencil PNG
+  variants.py                      # Parse + validate the `variants` input
   inventree_sync/                  # Package: KiCad→InvenTree part syncing
   requirements.txt                 # Runtime deps installed in release runs
   requirements-dev.txt             # pytest, used only in HW-Module-CI self-CI
