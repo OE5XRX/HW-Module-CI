@@ -192,3 +192,15 @@ def test_cli_rename(tmp_path):
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert _files(tmp_path / "out") == ["P-Slot-bom.csv"]
+
+
+def test_cli_error_escapes_newline(tmp_path):
+    p = tmp_path / "X.kicad_pro"
+    p.write_text("{}")
+    r = subprocess.run(
+        [sys.executable, str(SCRIPT), "--project", str(p),
+         "--variants", "a\n::warning::injected"],
+        capture_output=True, text=True)
+    assert r.returncode == 1
+    assert len(r.stderr.strip().splitlines()) == 1
+    assert r.stderr.startswith("::error::") and "%0A" in r.stderr

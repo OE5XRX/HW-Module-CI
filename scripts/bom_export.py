@@ -541,7 +541,7 @@ def stencils_identical(paths: list[Path]) -> bool:
     for path in paths:
         try:
             text = Path(path).read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             log.warning("Cannot read stencil %s (%s); treating stencils as different",
                         path, exc)
             return False

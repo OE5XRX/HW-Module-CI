@@ -602,3 +602,12 @@ def test_min_stock_max_wins_across_regrouped_variants():
     }
     _update_min_stock(_max_need_entries(boms), 10)
     assert saved == [("default", 40)]
+
+
+def test_stencils_identical_non_utf8_counts_as_different(tmp_path):
+    from bom_export import stencils_identical
+
+    a, b = tmp_path / "a.svg", tmp_path / "b.svg"
+    a.write_text("<svg/>")
+    b.write_bytes(b"\xff\xfe<svg/>")
+    assert stencils_identical([a, b]) is False
