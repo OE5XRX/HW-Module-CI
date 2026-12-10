@@ -2,6 +2,14 @@ name: Create Debug Docs (reusable)
 
 on:
   workflow_call:
+    inputs:
+      variants:
+        description: >
+          Comma-separated KiCad-10 design variants to export, e.g.
+          "2m,70cm". "default" = KiCad base. Empty = flat export as before.
+        type: string
+        required: false
+        default: ""
 
 jobs:
   export-ecad:
@@ -23,36 +31,12 @@ jobs:
           # `--` so a future *.kicad_* match starting with `-` can't be parsed as a sed option
           sed -i "s/<<VERSION>>/BETA-${COMMIT}/g" -- *.kicad_*
 
-      - name: KiBot production export
-        shell: bash
-        env:
-          PROJECT: ${{ steps.setup.outputs.project-name }}
-        run: |
-          set -euo pipefail
-          docker run --rm \
-            -v "$GITHUB_WORKSPACE:/workdir" \
-            -w /workdir \
-            ghcr.io/inti-cmnb/kicad10_auto_full:1.9.1-2_k10.0.5_d13.2_b4.2.4LTS \
-            kibot \
-              -c _ci/kibot/production.kibot.yaml \
-              -d output \
-              -e "${PROJECT}.kicad_sch" \
-              -b "${PROJECT}.kicad_pcb"
-
-      - name: Fix output directory permissions
-        shell: bash
-        run: sudo chmod -R a+w output/
-
-      - name: Generate stencil PNG from KiBot SVG
-        shell: bash
-        env:
-          PROJECT: ${{ steps.setup.outputs.project-name }}
-        run: |
-          set -euo pipefail
-          pip install -r _ci/scripts/requirements.txt
-          python3 _ci/scripts/make_stencil_image.py \
-            "output/${PROJECT}-stencil_top.svg" \
-            "output/${PROJECT}-stencil_top.png"
+      - name: Export production outputs
+        id: export
+        uses: OE5XRX/HW-Module-CI/.github/actions/export-production@main
+        with:
+          project: ${{ steps.setup.outputs.project-name }}
+          variants: ${{ inputs.variants }}
 
       - name: Upload artefacts
         uses: actions/upload-artifact@v7

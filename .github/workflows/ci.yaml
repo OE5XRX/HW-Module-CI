@@ -32,7 +32,9 @@ jobs:
             scripts/import_supplier_order.py \
             scripts/make_stencil_image.py \
             scripts/compute_next_version.py \
-            scripts/archive_previous_major.py
+            scripts/archive_previous_major.py \
+            scripts/variants.py \
+            scripts/kibot_variant_run.py
           python3 -m py_compile scripts/inventree_sync/*.py
 
       - name: Python requirements install dry-run
@@ -53,6 +55,7 @@ jobs:
           for f in \
             .github/workflows/*.yaml \
             .github/actions/setup/action.yml \
+            .github/actions/export-production/action.yml \
             kibot/*.yaml \
             doc/_config.yml \
             scripts/inventree_sync/default_categories.yaml; do

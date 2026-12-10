@@ -1,0 +1,169 @@
+name: Export production outputs
+description: >
+  Run the KiBot production export (BOM, iBOM, schematic PDF, STEP, 3D
+  renders, stencil, JLCPCB package) and render the stencil PNG. Without
+  variants the output is flat in output/, exactly as before. With
+  variants every listed KiCad-10 design variant is exported into
+  output/<variant>/ with file names <project>-<variant>-<suffix>
+  (<project>-<suffix> for the reserved name "default" = KiCad base).
+
+inputs:
+  project:
+    description: KiCad project basename (setup action output project-name)
+    required: true
+  variants:
+    description: >
+      Comma-separated design variants, e.g. "2m,70cm" or "default,Slot".
+      Empty = no variants (flat output).
+    required: false
+    default: ""
+
+outputs:
+  variants:
+    description: Validated variant list, one per line. Empty = flat output.
+    value: ${{ steps.validate.outputs.variants }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate variants
+      id: validate
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        RAW_VARIANTS: ${{ inputs.variants }}
+      run: |
+        set -euo pipefail
+        list=""
+        # Empty input: skip the script entirely so the no-variant path
+        # doesn't depend on anything new.
+        if [ -n "${RAW_VARIANTS//[[:space:]]/}" ]; then
+          list=$(python3 _ci/scripts/variants.py \
+            --project "${PROJECT}.kicad_pro" \
+            --variants "${RAW_VARIANTS}")
+          echo "Design variants to export:"
+          sed 's/^/  /' <<< "${list}"
+        else
+          echo "No design variants requested, flat export."
+        fi
+        {
+          echo "variants<<__VARIANTS_EOF__"
+          if [ -n "${list}" ]; then echo "${list}"; fi
+          echo "__VARIANTS_EOF__"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: KiBot production export
+      if: steps.validate.outputs.variants == ''
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+      run: |
+        set -euo pipefail
+        docker run --rm \
+          -v "$GITHUB_WORKSPACE:/workdir" \
+          -w /workdir \
+          ghcr.io/inti-cmnb/kicad10_auto_full:1.9.1-2_k10.0.5_d13.2_b4.2.4LTS \
+          kibot \
+            -c _ci/kibot/production.kibot.yaml \
+            -d output \
+            -e "${PROJECT}.kicad_sch" \
+            -b "${PROJECT}.kicad_pcb"
+
+    - name: KiBot production export per variant
+      if: steps.validate.outputs.variants != ''
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        VARIANTS: ${{ steps.validate.outputs.variants }}
+      run: |
+        set -euo pipefail
+        mapfile -t variants <<< "${VARIANTS}"
+        # One KiBot run per variant into output/<variant>/: several outputs
+        # (stencil, JLCPCB BOM/CPL, gerbers) carry no %v in their names and
+        # would overwrite each other in a shared run. The config copy
+        # redefines the project's variant with an empty file_id, so the
+        # file names come out exactly like the flat export and only the
+        # project-name prefix has to be renamed afterwards.
+        for v in "${variants[@]}"; do
+          if [ "$v" != default ]; then
+            cfg="_ci/kibot/_variant-${v}.kibot.yaml"
+            cp _ci/kibot/production.kibot.yaml "$cfg"
+            printf '\nvariants:\n  - name: "%s"\n    type: kicad\n    file_id: ""\n' "$v" >> "$cfg"
+          fi
+        done
+        # All variants in one container so KiBot's 3D-model cache is shared.
+        # kibot_variant_run.py works around KiBot 1.9.1 crashing on
+        # PCB-only footprints (OSHW logo) once a KiCad variant is active.
+        docker run --rm \
+          -v "$GITHUB_WORKSPACE:/workdir" \
+          -w /workdir \
+          -e PROJECT \
+          ghcr.io/inti-cmnb/kicad10_auto_full:1.9.1-2_k10.0.5_d13.2_b4.2.4LTS \
+          bash -euo pipefail -c '
+            for v in "$@"; do
+              echo "::group::KiBot variant ${v}"
+              if [ "$v" = default ]; then
+                python3 _ci/scripts/kibot_variant_run.py \
+                  -c _ci/kibot/production.kibot.yaml \
+                  -d "output/${v}" \
+                  -e "${PROJECT}.kicad_sch" \
+                  -b "${PROJECT}.kicad_pcb"
+              else
+                python3 _ci/scripts/kibot_variant_run.py \
+                  -c "_ci/kibot/_variant-${v}.kibot.yaml" \
+                  -d "output/${v}" \
+                  -e "${PROJECT}.kicad_sch" \
+                  -b "${PROJECT}.kicad_pcb" \
+                  --variant "${v}"
+              fi
+              echo "::endgroup::"
+            done
+          ' _ "${variants[@]}"
+
+    - name: Fix output directory permissions
+      shell: bash
+      run: sudo chmod -R a+w output/
+
+    - name: Name per-variant files <project>-<variant>-<suffix>
+      if: steps.validate.outputs.variants != ''
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        VARIANTS: ${{ steps.validate.outputs.variants }}
+      run: |
+        set -euo pipefail
+        mapfile -t variants <<< "${VARIANTS}"
+        for v in "${variants[@]}"; do
+          [ "$v" = default ] && continue
+          # Every KiBot output starts with the project name (%f), followed
+          # by "-" or "_" (JLCPCB/<P>_bom_jlc.csv). Insert the variant after
+          # it, inside output/<v>/ and output/<v>/JLCPCB/.
+          while IFS= read -r -d '' f; do
+            dir="${f%/*}"
+            base="${f##*/}"
+            mv -- "$f" "${dir}/${PROJECT}-${v}${base#"${PROJECT}"}"
+          done < <(find "output/${v}" -type f -name "${PROJECT}[-_.]*" -print0)
+        done
+
+    - name: Generate stencil PNG from KiBot SVG
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        VARIANTS: ${{ steps.validate.outputs.variants }}
+      run: |
+        set -euo pipefail
+        pip install -r _ci/scripts/requirements.txt
+        if [ -z "${VARIANTS}" ]; then
+          python3 _ci/scripts/make_stencil_image.py \
+            "output/${PROJECT}-stencil_top.svg" \
+            "output/${PROJECT}-stencil_top.png"
+        else
+          mapfile -t variants <<< "${VARIANTS}"
+          for v in "${variants[@]}"; do
+            stem="${PROJECT}-${v}"
+            [ "$v" = default ] && stem="${PROJECT}"
+            python3 _ci/scripts/make_stencil_image.py \
+              "output/${v}/${stem}-stencil_top.svg" \
+              "output/${v}/${stem}-stencil_top.png"
+          done
+        fi
