@@ -468,21 +468,25 @@ def _template_variants(api: InvenTreeAPI, template: Part) -> list[Part]:
 
 def check_no_orphan_variants(api: InvenTreeAPI, template: Part, name: str,
                              variants: list[str], version: str) -> None:
-    """Raise :class:`VariantSyncError` if *template* has variant Parts that
-    are not in *variants* (compared by name, before any variant Part is
-    created).  Their effective BOM would become wrong once the template's
-    common lines are recomputed without them, and this script does not
-    reconcile them."""
+    """Raise :class:`VariantSyncError` if *template* has variant Parts this
+    run does not manage: a name not in *variants*, or an expected name with
+    another revision (``create_variant_part`` only resolves *version*).
+    Checked before any variant Part is created.  Their effective BOM would
+    become wrong once the template's common lines are recomputed, and this
+    script does not reconcile them."""
     expected = {variant_part_name(name, v) for v in variants}
-    orphans = [p.name for p in _template_variants(api, template)
-               if p.name not in expected]
+    orphans = [f"{p.name} rev {getattr(p, 'revision', None)}"
+               for p in _template_variants(api, template)
+               if p.name not in expected
+               or str(getattr(p, "revision", "") or "") != str(version)]
     if orphans:
         raise VariantSyncError(
             f"Template '{template.name}' rev {version} has variant Part(s) "
-            f"not in --variants: {', '.join(orphans)}. The template's common "
-            "BOM lines are computed from --variants only, so their effective "
-            "BOM would become wrong. Delete those Parts in InvenTree or add "
-            "the variants back, and re-run.")
+            f"this sync does not manage: {', '.join(orphans)} (not in "
+            "--variants, or another revision). The template's common BOM "
+            "lines are computed from --variants only, so their effective BOM "
+            "would become wrong. Delete those Parts in InvenTree or add the "
+            "variants back, and re-run.")
 
 
 def variant_stencil_name(name: str, variant: str) -> str:
@@ -733,49 +737,57 @@ def _bom_lines(pcb: Part | None, entries: list[BomEntry]) -> dict[tuple[int, str
     return lines
 
 
-def reconcile_bom(
+@dataclasses.dataclass
+class BomPlan:
+    """Changes that make one assembly's own BomItems match the KiCad BOM."""
+
+    assembly: Part
+    deletes: list = dataclasses.field(default_factory=list)   # (item, reason)
+    updates: list = dataclasses.field(default_factory=list)   # (item, patch)
+    creates: list = dataclasses.field(default_factory=list)   # payload dicts
+
+    def __len__(self) -> int:
+        return len(self.deletes) + len(self.updates) + len(self.creates)
+
+
+class BomSyncInterrupted(RuntimeError):
+    """A BomItem write failed after others of the same sync succeeded."""
+
+
+def plan_bom(
     api: InvenTreeAPI,
     assembly: Part,
     pcb: Part | None,
     entries: list[BomEntry],
     *,
     inherited: bool,
-) -> None:
-    """Make *assembly*'s own BomItems exactly PCB (optional) + *entries*.
-
-    Variant mode only (template and variant Parts this script manages); the
-    non-variant path keeps the add-only :func:`populate_bom`.  Unlike
-    ``populate_bom`` this also repairs what an earlier run left behind:
+) -> BomPlan:
+    """Read *assembly*'s BOM and plan the changes to make its own BomItems
+    exactly PCB (optional) + *entries*.  Read-only.
 
     * a matching line with the wrong ``inherited`` flag or quantity is
       PATCHed (e.g. a legacy ``<P> Module`` that was set to 'Template');
     * a line that is no longer wanted is deleted (e.g. the intersection
-      shrank because a variant was added at the same revision, or a line
-      moved from a variant to the template);
+      changed because the variant list changed at the same revision);
     * duplicate lines for the same (sub-part, reference) are deleted.
 
     The KiCad BOM is the source of truth for these Parts: lines added by
     hand in InvenTree are deleted too (each deletion is logged as WARNING).
-
-    Only items whose ``part`` is *assembly* itself are touched: InvenTree's
-    BOM list for a variant also returns the template's inherited lines.
-    Re-running with the same input changes nothing.
+    Only items whose ``part`` is *assembly* itself are considered:
+    InvenTree's BOM list for a variant also returns the template's
+    inherited lines.  Raises ``requests`` errors (``raise_error=True``: an
+    empty list after an HTTP error would make every line look missing).
     """
     desired = _bom_lines(pcb, entries)
+    plan = BomPlan(assembly)
     seen: set[tuple[int, str]] = set()
-    created = updated = deleted = 0
-    # raise_error: an empty list after an HTTP error would make every line
-    # look missing and duplicate the whole BOM.
     for item in BomItem.list(api, part=assembly.pk, raise_error=True):
         if int(getattr(item, "part", assembly.pk)) != int(assembly.pk):
             continue  # inherited from the template, not ours to change
         key = (int(item.sub_part), item.reference or "")
         if key not in desired or key in seen:
-            log.warning("Deleting BomItem sub_part=%s reference=%r from '%s' (%s)",
-                        key[0], key[1], getattr(assembly, "name", assembly.pk),
-                        "duplicate" if key in seen else "not in the KiCad BOM")
-            item.delete()
-            deleted += 1
+            plan.deletes.append(
+                (item, "duplicate" if key in seen else "not in the KiCad BOM"))
             continue
         seen.add(key)
         patch_data = {}
@@ -788,8 +800,7 @@ def reconcile_bom(
         if qty_differs:
             patch_data["quantity"] = desired[key]
         if patch_data:
-            item.save(patch_data)
-            updated += 1
+            plan.updates.append((item, patch_data))
     for (sub_part_pk, reference), qty in desired.items():
         if (sub_part_pk, reference) in seen:
             continue
@@ -801,10 +812,66 @@ def reconcile_bom(
         }
         if inherited:
             payload["inherited"] = True
-        BomItem.create(api, payload)
-        created += 1
-    log.info("BOM of '%s' reconciled: %d created, %d updated, %d deleted",
-             getattr(assembly, "name", assembly.pk), created, updated, deleted)
+        plan.creates.append(payload)
+    return plan
+
+
+def apply_bom_plans(api: InvenTreeAPI, plans: list[BomPlan]) -> None:
+    """Apply *plans* (template + variants) in three passes: all deletes,
+    then all updates, then all creates.
+
+    Why this order: a line that moves between the template and a variant
+    is a delete on one Part and a create on the other.  Deleting first
+    means an interrupted run can leave a line *missing* from a variant's
+    effective BOM, but never counted twice (no doubled quantity that would
+    silently over-order or over-consume).  Every step is idempotent, so a
+    re-run completes the partition.  On a failed write
+    :class:`BomSyncInterrupted` says how far it got.
+    """
+    total = sum(len(p) for p in plans)
+    done = 0
+
+    def _name(plan: BomPlan) -> str:
+        return getattr(plan.assembly, "name", plan.assembly.pk)
+
+    try:
+        for plan in plans:
+            for item, reason in plan.deletes:
+                log.warning("Deleting BomItem sub_part=%s reference=%r from '%s' (%s)",
+                            item.sub_part, item.reference or "", _name(plan), reason)
+                item.delete()
+                done += 1
+        for plan in plans:
+            for item, patch_data in plan.updates:
+                item.save(patch_data)
+                done += 1
+        for plan in plans:
+            for payload in plan.creates:
+                BomItem.create(api, payload)
+                done += 1
+    except Exception as exc:
+        raise BomSyncInterrupted(
+            f"BOM reconcile interrupted after {done} of {total} change(s): {exc}. "
+            "Lines may be missing from a variant's effective BOM (never "
+            "doubled). The sync is idempotent: re-run it to complete.") from exc
+    for plan in plans:
+        log.info("BOM of '%s' reconciled: %d created, %d updated, %d deleted",
+                 _name(plan), len(plan.creates), len(plan.updates), len(plan.deletes))
+
+
+def reconcile_bom(
+    api: InvenTreeAPI,
+    assembly: Part,
+    pcb: Part | None,
+    entries: list[BomEntry],
+    *,
+    inherited: bool,
+) -> None:
+    """Plan and apply one assembly's BOM (see :func:`plan_bom`).  Variant
+    mode reconciles the template and all variants together via
+    :func:`plan_bom` + :func:`apply_bom_plans`; the non-variant path keeps
+    the add-only :func:`populate_bom`."""
+    apply_bom_plans(api, [plan_bom(api, assembly, pcb, entries, inherited=inherited)])
 
 
 # ---------------------------------------------------------------------------
@@ -1191,17 +1258,24 @@ def _match_variant_entries(
                 e.inventree_part = list(rep.inventree_part)
 
 
-def _reconcile_or_stop(api, assembly, pcb, entries, inherited: bool,
-                       collector: ErrorCollector) -> bool:
-    """reconcile_bom; on an API error record it and return False so the
-    remaining BOMs are left alone for this run (re-run heals)."""
+def _reconcile_variant_boms(api, template, pcb, common, variant_parts, diffs,
+                            collector: ErrorCollector) -> None:
+    """Read and plan every BOM (template + all variants) first; write only if
+    all reads succeeded.  Errors go to *collector* (exit 1 at the end)."""
+    log.info("Template BOM: PCB + %d common line(s)", len(common))
     try:
-        reconcile_bom(api, assembly, pcb, entries, inherited=inherited)
-        return True
+        plans = [plan_bom(api, template, pcb, common, inherited=True)]
+        for v, vpart in variant_parts.items():
+            log.info("Variant %r: %d own line(s) on '%s'", v, len(diffs[v]), vpart.name)
+            plans.append(plan_bom(api, vpart, None, diffs[v], inherited=False))
     except requests.exceptions.RequestException as exc:
-        collector.add("BomItems", getattr(assembly, "name", str(assembly.pk)),
-                      f"BOM reconcile failed ({exc}); remaining BOMs skipped")
-        return False
+        collector.add("BomItems", getattr(template, "name", str(template.pk)),
+                      f"reading the BOMs failed ({exc}); no BOM was changed")
+        return
+    try:
+        apply_bom_plans(api, plans)
+    except BomSyncInterrupted as exc:
+        collector.add("BomItems", getattr(template, "name", str(template.pk)), str(exc))
 
 
 def _max_need_entries(boms: dict[str, list[BomEntry]]) -> list[BomEntry]:
@@ -1386,14 +1460,10 @@ def main_variants(args: argparse.Namespace) -> None:
         log.error("Part matching had errors: BOMs of the template and variant "
                   "Parts are NOT reconciled in this run (re-run when fixed)")
     else:
-        log.info("Template BOM: PCB + %d common line(s)", len(common))
-        bom_sync = _reconcile_or_stop(api, template, pcb, common, True, collector)
+        _reconcile_variant_boms(api, template, pcb, common, variant_parts, diffs, collector)
 
     for v in variants:
         vpart = variant_parts[v]
-        if bom_sync:
-            log.info("Variant %r: %d own line(s) on '%s'", v, len(diffs[v]), vpart.name)
-            bom_sync = _reconcile_or_stop(api, vpart, None, diffs[v], False, collector)
         try:
             generate_cost_report(api, vpart, boms[v])
         except Exception as exc:

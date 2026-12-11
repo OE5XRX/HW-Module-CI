@@ -99,6 +99,8 @@ class FakeInvenTree:
         self.bom_saves: list[tuple] = []
         self.fail_part_list = False
         self.fail_bom_list = False
+        self.fail_bom_list_for: set = set()
+        self.fail_creates_after = None
         self.ignore_filters = False
         self.bom_deletes: list[tuple] = []
         self.component_parts: dict[str, MagicMock] = {}
@@ -146,7 +148,7 @@ class FakeInvenTree:
         return None
 
     def bom_list(self, api, part, **kwargs):
-        if self.fail_bom_list:  # like inventree 0.23.1 list()
+        if self.fail_bom_list or part in self.fail_bom_list_for:  # like inventree 0.23.1 list()
             if kwargs.get("raise_error"):
                 raise requests.exceptions.HTTPError("502 Bad Gateway")
             return []
@@ -168,7 +170,8 @@ class FakeInvenTree:
 
         def delete():
             self.bom_deletes.append((b["part"], b["sub_part"], b["reference"]))
-            self.bom.remove(b)
+            # by identity: duplicates are equal dicts
+            self.bom[:] = [x for x in self.bom if x is not b]
 
         return SimpleNamespace(
             pk=id(b), part=b["part"], sub_part=b["sub_part"], reference=b["reference"],
@@ -176,6 +179,8 @@ class FakeInvenTree:
             save=save, delete=delete)
 
     def bom_create(self, api, data):
+        if self.fail_creates_after is not None and len(self.bom_creates) >= self.fail_creates_after:
+            raise requests.exceptions.HTTPError("500 Internal Server Error")
         self.bom_creates.append(dict(data))
         self.bom.append(dict(data))
 
@@ -940,3 +945,100 @@ def test_reconcile_sums_repeated_rows():
         BI.create.side_effect = fake.bom_create
         reconcile_bom(MagicMock(), asm, None, rows, inherited=False)
     assert [(b["reference"], b["quantity"]) for b in fake.bom_creates] == [("R1", 2)]
+
+
+
+def _effective(fake, part):
+    """(sub_part, reference) lines a Part really has: own + inherited from
+    its template, as InvenTree would build it."""
+    rows = [(b["sub_part"], b["reference"]) for b in fake.bom if b["part"] == part.pk]
+    if getattr(part, "variant_of", None):
+        rows += [(b["sub_part"], b["reference"]) for b in fake.bom
+                 if b["part"] == part.variant_of and b.get("inherited")]
+    return rows
+
+
+def test_orphan_check_compares_revision(fm, monkeypatch, capsys):
+    """A child with an expected name but another revision is never
+    reconciled by this sync, so it must abort it."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    template = fake.by_name("FMTransceiver Module")
+    fake.add_part(name="FMTransceiver 2m Module", revision="0.9", variant_of=template.pk)
+    snapshot = [dict(b) for b in fake.bom]
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert any(l.startswith("::error::") and "FMTransceiver 2m Module rev 0.9" in l
+               for l in err.splitlines())
+    assert fake.bom == snapshot
+
+
+def test_all_boms_read_before_first_write(fm, monkeypatch):
+    """'2m' then '2m,70cm': the template must lose U101/FL101. If reading
+    the 70cm BOM fails, nothing may be written (not even the template)."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m"))
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))  # creates 70cm Part
+    # Go back to the '2m'-only partition by hand, then fail 70cm's BOM read
+    template = fake.by_name("FMTransceiver Module")
+    v70 = fake.by_name("FMTransceiver 70cm Module")
+    fake.bom = [b for b in fake.bom if b["part"] != template.pk]
+    for sub, ref in [(fake.by_name("FMTransceiver PCB").pk, ""),
+                     (fake.component_parts["C1525"].pk, "C1"),
+                     (fake.component_parts["C17414"].pk, "R1"),
+                     (fake.component_parts["C3001504"].pk, "U101")]:
+        fake.bom.append({"part": template.pk, "sub_part": sub, "reference": ref,
+                         "quantity": 1, "inherited": True})
+    snapshot = [dict(b) for b in fake.bom]
+    creates, saves, deletes = len(fake.bom_creates), len(fake.bom_saves), len(fake.bom_deletes)
+    fake.fail_bom_list_for = {v70.pk}
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert exc.value.code == 1
+    assert fake.bom == snapshot
+    assert (len(fake.bom_creates), len(fake.bom_saves), len(fake.bom_deletes)) == \
+        (creates, saves, deletes)
+
+
+def test_interrupted_write_never_doubles_a_line_and_rerun_heals(fm, monkeypatch, caplog):
+    """'2m,70cm' then '2m' alone is not allowed (orphan), so use the other
+    direction: '2m' then '2m,70cm' moves U101/FL101 from the template to
+    the 2m variant. Fail the second create: deletes ran first, so 2m's
+    effective BOM may miss a line but never has one twice. A re-run heals."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m"))
+    fake.fail_creates_after = len(fake.bom_creates) + 1  # 2nd create fails
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert exc.value.code == 1
+    assert "interrupted" in caplog.text and "re-run it to complete" in caplog.text
+    v2m = fake.by_name("FMTransceiver 2m Module")
+    eff = _effective(fake, v2m)
+    assert len(eff) == len(set(eff)), f"line counted twice: {eff}"
+
+    fake.fail_creates_after = None
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    names = {p.pk: p.name for p in [*fake.parts, *fake.component_parts.values()]}
+    assert sorted(names[s] for s, _ in _effective(fake, v2m)) == sorted(
+        ["FMTransceiver PCB", "C1525", "C17414", "C3001504", "139-LFCN-180"])
+
+
+def test_dry_run_flags_variant_with_other_revision(fm, monkeypatch):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    template = fake.by_name("FMTransceiver Module")
+    fake.add_part(name="FMTransceiver 2m Module", revision="0.9", variant_of=template.pk)
+    reporters = []
+
+    class Recording(bom_export.DryRunReporter):
+        def __init__(self):
+            super().__init__()
+            reporters.append(self)
+
+    monkeypatch.setattr(bom_export, "DryRunReporter", Recording)
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm", extra=("--dry-run",)))
+    fails = [r for r in reporters[0].records if r.action == "FAIL"]
+    assert any("rev 0.9" in r.detail for r in fails)
