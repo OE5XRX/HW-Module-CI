@@ -816,14 +816,29 @@ def plan_bom(
     return plan
 
 
+def _patch_raises(item, patch_data: dict) -> bool:
+    """True if a PATCH adds to an effective BOM: a higher quantity, or
+    ``inherited`` switched on (the template line reaches its variants)."""
+    if patch_data.get("inherited") is True and not bool(getattr(item, "inherited", False)):
+        return True
+    if "quantity" in patch_data:
+        try:
+            return float(patch_data["quantity"]) > float(getattr(item, "quantity", 0) or 0)
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
 def apply_bom_plans(api: InvenTreeAPI, plans: list[BomPlan]) -> None:
-    """Apply *plans* (template + variants) in three passes: all deletes,
-    then all updates, then all creates.
+    """Apply *plans* (template + variants) in passes over all Parts: all
+    deletes, then updates that lower a quantity or switch ``inherited``
+    off, then the other updates, then all creates.
 
     Why this order: a line that moves between the template and a variant
-    is a delete on one Part and a create on the other.  Deleting first
-    means an interrupted run can leave a line *missing* from a variant's
-    effective BOM, but never counted twice (no doubled quantity that would
+    is a delete on one Part and a create on the other (or, for repeated
+    rows of the same reference, a quantity down on one and up on the
+    other).  Lowering first means an interrupted run can leave a line
+    *missing* from a variant's effective BOM, but never counted twice (no doubled quantity that would
     silently over-order or over-consume).  Every step is idempotent, so a
     re-run completes the partition.  On a failed write
     :class:`BomSyncInterrupted` says how far it got.
@@ -841,10 +856,14 @@ def apply_bom_plans(api: InvenTreeAPI, plans: list[BomPlan]) -> None:
                             item.sub_part, item.reference or "", _name(plan), reason)
                 item.delete()
                 done += 1
-        for plan in plans:
-            for item, patch_data in plan.updates:
-                item.save(patch_data)
-                done += 1
+        # Updates that only lower what a Part's effective BOM contains go
+        # first (quantity down, inherited True -> False), then the rest.
+        for raising in (False, True):
+            for plan in plans:
+                for item, patch_data in plan.updates:
+                    if _patch_raises(item, patch_data) is raising:
+                        item.save(patch_data)
+                        done += 1
         for plan in plans:
             for payload in plan.creates:
                 BomItem.create(api, payload)
@@ -857,21 +876,6 @@ def apply_bom_plans(api: InvenTreeAPI, plans: list[BomPlan]) -> None:
     for plan in plans:
         log.info("BOM of '%s' reconciled: %d created, %d updated, %d deleted",
                  _name(plan), len(plan.creates), len(plan.updates), len(plan.deletes))
-
-
-def reconcile_bom(
-    api: InvenTreeAPI,
-    assembly: Part,
-    pcb: Part | None,
-    entries: list[BomEntry],
-    *,
-    inherited: bool,
-) -> None:
-    """Plan and apply one assembly's BOM (see :func:`plan_bom`).  Variant
-    mode reconciles the template and all variants together via
-    :func:`plan_bom` + :func:`apply_bom_plans`; the non-variant path keeps
-    the add-only :func:`populate_bom`."""
-    apply_bom_plans(api, [plan_bom(api, assembly, pcb, entries, inherited=inherited)])
 
 
 # ---------------------------------------------------------------------------
@@ -1186,7 +1190,7 @@ def _bom_csv_problem(csv_path: Path) -> Optional[str]:
     """Why *csv_path* is not a usable KiBot BOM, or None.
 
     A header-only file is valid (every part DNP); a zero-byte file or one
-    without the KiBot BOM header is not, because reconcile_bom would read it
+    without the KiBot BOM header is not, because the reconcile would read it
     as "empty BOM" and delete every line (the InvenTree step runs even after
     a failed export).  Only the header is checked, not the rows.
     """
@@ -1452,7 +1456,7 @@ def main_variants(args: argparse.Namespace) -> None:
             ensure_related_parts(api, pcb, stencils[v])
 
     common, diffs = split_variant_boms(boms)
-    # reconcile_bom deletes lines that are not wanted. A line whose Part
+    # The BOM reconcile deletes lines that are not wanted. A line whose Part
     # could not be resolved (e.g. a transient API error) would look unwanted,
     # so with any matching error the BOMs are left untouched for this run.
     bom_sync = not collector.has_errors()

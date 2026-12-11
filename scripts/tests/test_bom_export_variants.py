@@ -775,7 +775,6 @@ def test_matching_errors_skip_bom_reconcile(fm, monkeypatch):
 def test_reconcile_never_touches_inherited_template_lines(monkeypatch):
     """A variant's BOM list includes its template's inherited lines; the
     variant reconcile must not delete them."""
-    from bom_export import reconcile_bom
 
     fake = FakeInvenTree()
     template = fake.add_part(name="T", is_template=True)
@@ -790,7 +789,6 @@ def test_reconcile_never_touches_inherited_template_lines(monkeypatch):
 
 
 def test_reconcile_fixes_quantity(monkeypatch):
-    from bom_export import reconcile_bom
 
     fake = FakeInvenTree()
     asm = fake.add_part(name="A")
@@ -934,7 +932,6 @@ def test_legacy_dry_run_flags_existing_template(fm, tmp_path, monkeypatch):
 
 
 def test_reconcile_sums_repeated_rows():
-    from bom_export import reconcile_bom
 
     fake = FakeInvenTree()
     asm = fake.add_part(name="A")
@@ -946,6 +943,12 @@ def test_reconcile_sums_repeated_rows():
         reconcile_bom(MagicMock(), asm, None, rows, inherited=False)
     assert [(b["reference"], b["quantity"]) for b in fake.bom_creates] == [("R1", 2)]
 
+
+
+def reconcile_bom(api, assembly, pcb, entries, *, inherited):
+    """Single-Part plan + apply (production reconciles all Parts together)."""
+    bom_export.apply_bom_plans(
+        api, [bom_export.plan_bom(api, assembly, pcb, entries, inherited=inherited)])
 
 
 def _effective(fake, part):
@@ -1042,3 +1045,53 @@ def test_dry_run_flags_variant_with_other_revision(fm, monkeypatch):
         run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm", extra=("--dry-run",)))
     fails = [r for r in reporters[0].records if r.action == "FAIL"]
     assert any("rev 0.9" in r.detail for r in fails)
+
+
+def test_apply_bom_plans_orders_passes_across_parts():
+    """All deletes (any Part) before lowering updates before raising updates
+    before creates, regardless of plan order (template plan comes first)."""
+    calls = []
+
+    def item(label, **attrs):
+        it = SimpleNamespace(sub_part=1, reference=label, **attrs)
+        it.delete = lambda: calls.append(("delete", label))
+        it.save = lambda data: calls.append(("save", label))
+        return it
+
+    template_plan = bom_export.BomPlan(SimpleNamespace(pk=1, name="T"))
+    template_plan.updates.append((item("T-qty-up", quantity=1, inherited=True), {"quantity": 2}))
+    template_plan.updates.append((item("T-inherit-on", quantity=1, inherited=False), {"inherited": True}))
+    template_plan.creates.append({"reference": "T-new"})
+    variant_plan = bom_export.BomPlan(SimpleNamespace(pk=2, name="V"))
+    variant_plan.deletes.append((item("V-gone"), "not in the KiCad BOM"))
+    variant_plan.updates.append((item("V-qty-down", quantity=2, inherited=False), {"quantity": 1}))
+
+    with patch("bom_export.BomItem") as BI:
+        BI.create.side_effect = lambda api, payload: calls.append(("create", payload["reference"]))
+        bom_export.apply_bom_plans(MagicMock(), [template_plan, variant_plan])
+    assert calls == [("delete", "V-gone"), ("save", "V-qty-down"),
+                     ("save", "T-qty-up"), ("save", "T-inherit-on"), ("create", "T-new")]
+
+
+def test_interrupted_move_variant_to_template_never_doubles(fm, monkeypatch):
+    """70cm becomes equal to 2m, so U101/FL101 move from both variants to
+    the template (deletes on the variants, creates on the template). A
+    failing template create must not leave both the inherited line and a
+    variant's own line; a re-run heals."""
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    (fm / "70cm" / "FMTransceiver-70cm-bom.csv").write_text(_csv(FM_BOMS["2m"]))
+    fake.fail_creates_after = len(fake.bom_creates) + 1  # 2nd create fails
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    for v in ("2m", "70cm"):
+        eff = _effective(fake, fake.by_name(f"FMTransceiver {v} Module"))
+        assert len(eff) == len(set(eff)), f"{v}: line counted twice: {eff}"
+
+    fake.fail_creates_after = None
+    run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    template = fake.by_name("FMTransceiver Module")
+    assert {k[0] for k in _lines(fake, template)} == {
+        "FMTransceiver PCB", "C1525", "C17414", "C3001504", "139-LFCN-180"}
+    for v in ("2m", "70cm"):
+        assert _lines(fake, fake.by_name(f"FMTransceiver {v} Module")) == {}
