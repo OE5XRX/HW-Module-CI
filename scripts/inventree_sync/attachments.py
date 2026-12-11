@@ -42,12 +42,16 @@ _KIBOT_OUTPUT_MAPPING: list[tuple[str, str, str]] = [
 
 def attach_kibot_outputs(
     api: InvenTreeAPI,
-    pcb: Part,
-    assembly: Part,
-    stencil: Part,
+    pcb: Part | None,
+    assembly: Part | None,
+    stencil: Part | None,
     output_dir: str | Path,
 ) -> None:
     """Auto-discover KiBot outputs in *output_dir* and attach to Parts.
+
+    A target passed as ``None`` is skipped together with all its patterns
+    (variant mode attaches the shared PCB/stencil files only once, from the
+    first variant folder).
 
     Idempotent: any file whose basename is already attached to its
     target Part is skipped.  Files that would duplicate ``Part.image``
@@ -96,6 +100,8 @@ def attach_kibot_outputs(
         return names
 
     for pattern, target_kwarg, comment in _KIBOT_OUTPUT_MAPPING:
+        if targets[target_kwarg] is None:
+            continue
         matches = sorted(output_dir.glob(pattern))
         if not matches:
             unmatched_patterns += 1

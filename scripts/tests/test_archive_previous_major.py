@@ -359,6 +359,65 @@ def test_snapshot_excludes_any_v_prefixed_subdir(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Per-variant subfolders (design variants: <repo>/<variant>/…)
+# ---------------------------------------------------------------------------
+
+def test_snapshot_includes_variant_dirs(tmp_path):
+    """Variant folders (2m/, 70cm/, incl. nested JLCPCB/) are archived
+    completely; older v<N>/ archives are not, and the new archive (which
+    lives inside src, as in main()) does not recurse into itself."""
+    src = tmp_path / "HW-Module-FMTransceiver"
+    (src / "2m" / "JLCPCB").mkdir(parents=True)
+    (src / "70cm").mkdir()
+    (src / "v1").mkdir()
+    (src / "index.md").write_text("---\ntitle: FM\n---\nbody\n")
+    (src / "2m" / "a.pdf").write_bytes(b"%PDF 2m\n")
+    (src / "70cm" / "b.pdf").write_bytes(b"%PDF 70cm\n")
+    (src / "2m" / "JLCPCB" / "c.zip").write_bytes(b"PK zip\n")
+    (src / "v1" / "old.pdf").write_bytes(b"%PDF old\n")
+    dst = src / "v2"
+
+    apm.snapshot_consumer_dir(src, dst)
+
+    assert (dst / "index.md").is_file()
+    assert (dst / "2m" / "a.pdf").read_bytes() == b"%PDF 2m\n"
+    assert (dst / "70cm" / "b.pdf").read_bytes() == b"%PDF 70cm\n"
+    assert (dst / "2m" / "JLCPCB" / "c.zip").read_bytes() == b"PK zip\n"
+    assert not (dst / "v1").exists()
+    assert not (dst / "v2").exists()
+    # Live variant folders are left untouched.
+    assert (src / "2m" / "a.pdf").is_file()
+
+
+def test_snapshot_keeps_variant_dir_starting_with_v(tmp_path):
+    """Only v<digit>* folders are archives. A variant named e.g. `vhf`
+    starts with `v` but is a normal variant folder and must be archived."""
+    src = tmp_path / "HW-Module-FMTransceiver"
+    (src / "vhf").mkdir(parents=True)
+    (src / "index.md").write_text("live\n")
+    (src / "vhf" / "a.pdf").write_bytes(b"%PDF vhf\n")
+    dst = src / "v1"
+
+    apm.snapshot_consumer_dir(src, dst)
+
+    assert (dst / "vhf" / "a.pdf").read_bytes() == b"%PDF vhf\n"
+
+
+def test_rewrite_marks_nested_markdown(tmp_path):
+    archive = tmp_path / "v2"
+    (archive / "2m").mkdir(parents=True)
+    (archive / "index.md").write_text("---\ntitle: FM\n---\nbody\n")
+    (archive / "2m" / "notes.md").write_text("---\ntitle: 2m\n---\nbody 2m\n")
+
+    modified_count = apm.rewrite_archived_markdown(archive)
+
+    assert modified_count == 2
+    assert "nav_exclude: true" in (archive / "index.md").read_text()
+    nested = (archive / "2m" / "notes.md").read_text()
+    assert nested.startswith("---\ntitle: 2m\nnav_exclude: true\n---\n")
+
+
+# ---------------------------------------------------------------------------
 # main — end-to-end orchestration (subprocess stubbed)
 # ---------------------------------------------------------------------------
 

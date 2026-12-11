@@ -6,6 +6,12 @@ Creates a PCB part and an assembly part in InvenTree, then populates the BOM
 with all components from the CSV.  Any parts not yet present in InvenTree are
 created automatically (via LCSC / Mouser) before the BOM is assembled.
 
+Variant mode (``--variants "2m,70cm" --output_dir output/``): one shared
+``<P> PCB``, a template ``<P> Module`` carrying the BOM lines common to all
+variants (``inherited=True``) and one ``<P> <variant> Module`` per variant
+(``variant_of`` the template) carrying only its own lines.  The per-variant
+inputs are read from ``<output_dir>/<variant>/<file_stem>-…``.
+
 Required environment variables:
     INVENTREE_API_HOST     – InvenTree server URL
     INVENTREE_API_TOKEN    – API token  (or use USERNAME + PASSWORD instead)
@@ -14,10 +20,15 @@ Required environment variables:
 
 import argparse
 import csv
+import dataclasses
+import hashlib
 import logging
+import re
 import sys
+from pathlib import Path
 from typing import Optional
 
+import requests
 from inventree.api import InvenTreeAPI
 from inventree.company import Company, SupplierPart
 from inventree.part import BomItem, Part, PartCategory
@@ -28,6 +39,10 @@ from inventree_sync.categories import load_category_map
 from inventree_sync.client import ensure_related_parts, find_part_by_name_and_revision, get_or_create_supplier
 from inventree_sync.cost_report import generate_cost_report
 from inventree_sync.dry_run import DryRunReporter
+from inventree_sync.variants_bom import bom_key, split_variant_boms
+from variants import (
+    DEFAULT, VariantError, escape_annotation, file_stem, load_project_variants, parse_variants,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
@@ -334,10 +349,21 @@ def create_pcb_part(
     return part
 
 
+_TEMPLATE_IN_LEGACY_MSG = (
+    "InvenTree part '{full_name}' rev {version} (pk={pk}) is a variant "
+    "template from a sync with --variants. A sync without --variants would "
+    "use it as a buildable assembly. Run with the module's --variants, or "
+    "delete the template and its variants in InvenTree first.")
+
+
 def create_assembly_part(api: InvenTreeAPI, category: PartCategory, name: str, version: str, image: str | None) -> Part:
     full_name = f"{name} Module"
     existing = find_part_by_name_and_revision(api, full_name, version)
     if existing is not None:
+        # `is True`: only a real template flag counts (no extra API call).
+        if getattr(existing, "is_template", False) is True:
+            raise VariantSyncError(_TEMPLATE_IN_LEGACY_MSG.format(
+                full_name=full_name, version=version, pk=existing.pk))
         log.info("Reusing existing assembly part '%s' rev %s (pk=%s)",
                  full_name, version, existing.pk)
         return existing
@@ -364,8 +390,14 @@ def create_stencil_part(
     image: str | None = None,
     *,
     fab_supplier: Optional[Company] = None,
+    full_name: Optional[str] = None,
 ) -> Part:
-    full_name = f"{name} SMT Stencil"
+    """Create or reuse the ``<name> SMT Stencil`` Part.
+
+    *full_name* overrides the Part name (variant mode, one stencil per
+    variant: see :func:`variant_stencil_name`).
+    """
+    full_name = full_name or f"{name} SMT Stencil"
     existing = find_part_by_name_and_revision(api, full_name, version)
     if existing is not None:
         log.info("Reusing existing stencil part '%s' rev %s (pk=%s)",
@@ -388,6 +420,195 @@ def create_stencil_part(
         _ensure_fab_supplier_part(api, part, fab_supplier,
                                   f"{full_name} rev {version}")
     return part
+
+
+# ---------------------------------------------------------------------------
+# Variant mode: template + variant parts
+# ---------------------------------------------------------------------------
+
+class VariantSyncError(RuntimeError):
+    """An existing InvenTree Part conflicts with the template/variant layout.
+
+    Raised instead of silently converting a Part (e.g. a ``<P> Module`` from
+    an earlier non-variant run that is not a template).  Needs a human
+    decision in InvenTree, so the sync aborts.
+    """
+
+
+def variant_part_name(name: str, variant: str) -> str:
+    """InvenTree name of a variant assembly.
+
+    ``default`` (the KiCad base design) has no name of its own, so it is
+    ``"<name> Module (default)"``; every other variant is
+    ``"<name> <variant> Module"``.
+    """
+    if variant == DEFAULT:
+        return f"{name} Module (default)"
+    return f"{name} {variant} Module"
+
+
+def _template_variants(api: InvenTreeAPI, template: Part) -> list[Part]:
+    """All variant Parts of *template*.
+
+    ``raise_error=True``: the inventree client otherwise returns ``[]`` on
+    an HTTP error, which would look like "no variants" and let the sync
+    recompute the template's common lines without them.  The result is
+    re-filtered because some servers ignore unknown filters.
+    """
+    try:
+        parts = Part.list(api, variant_of=template.pk, raise_error=True)
+    except requests.exceptions.RequestException as exc:
+        raise VariantSyncError(
+            f"Could not list the variants of '{template.name}' (pk={template.pk}): "
+            f"{exc}. Aborting before any change; re-run.") from exc
+    return [p for p in parts
+            if getattr(p, "variant_of", None) is not None
+            and int(p.variant_of) == int(template.pk)]
+
+
+def check_no_orphan_variants(api: InvenTreeAPI, template: Part, name: str,
+                             variants: list[str], version: str) -> None:
+    """Raise :class:`VariantSyncError` if *template* has variant Parts this
+    run does not manage: a name not in *variants*, or an expected name with
+    another revision (``create_variant_part`` only resolves *version*).
+    Checked before any variant Part is created.  Their effective BOM would
+    become wrong once the template's common lines are recomputed, and this
+    script does not reconcile them."""
+    expected = {variant_part_name(name, v) for v in variants}
+    orphans = [f"{p.name} rev {getattr(p, 'revision', None)}"
+               for p in _template_variants(api, template)
+               if p.name not in expected
+               or str(getattr(p, "revision", "") or "") != str(version)]
+    if orphans:
+        raise VariantSyncError(
+            f"Template '{template.name}' rev {version} has variant Part(s) "
+            f"this sync does not manage: {', '.join(orphans)} (not in "
+            "--variants, or another revision). The template's common BOM "
+            "lines are computed from --variants only, so their effective BOM "
+            "would become wrong. Delete those Parts in InvenTree or add the "
+            "variants back, and re-run.")
+
+
+def variant_stencil_name(name: str, variant: str) -> str:
+    """InvenTree name of a per-variant stencil (same scheme as the modules)."""
+    if variant == DEFAULT:
+        return f"{name} SMT Stencil (default)"
+    return f"{name} {variant} SMT Stencil"
+
+
+def create_template_part(
+    api: InvenTreeAPI,
+    category: PartCategory,
+    name: str,
+    version: str,
+    image: str | None,
+) -> Part:
+    """Create or reuse the template ``<name> Module`` (``is_template=True``).
+
+    The template is never built; it only carries the inherited BOM lines
+    common to all variants.  An existing ``<name> Module`` of the same
+    revision that is *not* a template (e.g. from an earlier run without
+    variants) raises :class:`VariantSyncError` — it is never converted.
+    """
+    full_name = f"{name} Module"
+    existing = find_part_by_name_and_revision(api, full_name, version)
+    if existing is not None:
+        if not getattr(existing, "is_template", False):
+            raise VariantSyncError(
+                f"InvenTree part '{full_name}' rev {version} (pk={existing.pk}) "
+                "exists but is not a template. It was probably created by a "
+                "sync without variants. Refusing to convert it silently: delete "
+                "it in InvenTree, or set 'Template' on it, and re-run. On re-run "
+                "its BOM is reconciled to the PCB + lines common to all variants "
+                "(marked inherited); every other line is removed.")
+        log.info("Reusing existing template part '%s' rev %s (pk=%s)",
+                 full_name, version, existing.pk)
+        return existing
+
+    part = Part.create(api, {
+        "category": category.pk,
+        "name": full_name,
+        "revision": version,
+        "component": True,
+        "assembly": True,
+        "is_template": True,
+    })
+    if image is not None:
+        assert part.uploadImage(image) is not None, f"Image upload failed: {image}"
+    log.info("Created template part '%s' rev %s (pk=%s)", full_name, version, part.pk)
+    return part
+
+
+def create_variant_part(
+    api: InvenTreeAPI,
+    category: PartCategory,
+    template: Part,
+    name: str,
+    variant: str,
+    version: str,
+    image: str | None,
+) -> Part:
+    """Create or reuse the variant assembly of *template* for *variant*.
+
+    An existing Part with the same name + revision whose ``variant_of`` is
+    not *template* raises :class:`VariantSyncError`.
+    """
+    full_name = variant_part_name(name, variant)
+    existing = find_part_by_name_and_revision(api, full_name, version)
+    if existing is not None:
+        variant_of = getattr(existing, "variant_of", None)
+        if variant_of is None or int(variant_of) != int(template.pk):
+            raise VariantSyncError(
+                f"InvenTree part '{full_name}' rev {version} (pk={existing.pk}) "
+                f"exists with variant_of={variant_of}, expected the template "
+                f"'{template.name}' (pk={template.pk}). Refusing to re-link it "
+                "silently: fix it in InvenTree and re-run.")
+        log.info("Reusing existing variant part '%s' rev %s (pk=%s)",
+                 full_name, version, existing.pk)
+        return existing
+
+    part = Part.create(api, {
+        "category": category.pk,
+        "name": full_name,
+        "revision": version,
+        "component": True,
+        "assembly": True,
+        "trackable": True,
+        "variant_of": template.pk,
+    })
+    if image is not None:
+        assert part.uploadImage(image) is not None, f"Image upload failed: {image}"
+    log.info("Created variant part '%s' rev %s (pk=%s, variant_of=%s)",
+             full_name, version, part.pk, template.pk)
+    return part
+
+
+# KiCad writes the plot time into the SVG title
+# (`<title>SVG Image created as …-F_Paste.svg date 2026-12-10T10:00:00 </title>`),
+# so two plots of the same paste layer are never byte-identical.
+_SVG_DATE_RE = re.compile(r"date \d{4}-\d{2}-\d{2}T[0-9:.+-]+")
+
+
+def stencils_identical(paths: list[Path]) -> bool:
+    """True if all stencil SVGs are equal after removing KiCad's timestamps.
+
+    A missing file counts as "not identical" (falls back to one stencil per
+    variant, which is never wrong, only more parts).
+    """
+    first: Optional[str] = None
+    for path in paths:
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            log.warning("Cannot read stencil %s (%s); treating stencils as different",
+                        path, exc)
+            return False
+        digest = hashlib.sha256(_SVG_DATE_RE.sub("date", text).encode()).hexdigest()
+        if first is None:
+            first = digest
+        elif digest != first:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -439,11 +660,18 @@ def _update_min_stock(
 def populate_bom(
     api: InvenTreeAPI,
     assembly: Part,
-    pcb: Part,
+    pcb: Part | None,
     entries: list[BomEntry],
     planned_builds: int = 0,
+    *,
+    inherited: bool = False,
 ) -> None:
     """Create BomItems on *assembly*: one for the PCB, one per BomEntry.
+
+    *pcb* ``None`` skips the PCB line (variant parts inherit it from the
+    template).  *inherited* ``True`` marks every created BomItem as inherited
+    (the template's lines, so its variants inherit them); ``False`` sends no
+    flag (InvenTree default: not inherited).
 
     Idempotent: when the same Assembly already has BomItems linking to
     the same sub-parts with the same reference designators, the existing
@@ -468,16 +696,22 @@ def populate_bom(
         if key in existing_keys:
             skipped += 1
             return
-        BomItem.create(api, {
+        payload = {
             "part": assembly.pk,
             "sub_part": sub_part_pk,
             "reference": reference,
             "quantity": qty,
-        })
+        }
+        # Only send the flag when set: InvenTree defaults to False, and the
+        # non-variant path keeps exactly its previous API payload.
+        if inherited:
+            payload["inherited"] = True
+        BomItem.create(api, payload)
         existing_keys.add(key)
         created += 1
 
-    _maybe_create(pcb.pk, "", 1)
+    if pcb is not None:
+        _maybe_create(pcb.pk, "", 1)
 
     for entry in entries:
         for inv_part in entry.inventree_part:
@@ -490,6 +724,160 @@ def populate_bom(
         _update_min_stock(entries, planned_builds)
 
 
+def _bom_lines(pcb: Part | None, entries: list[BomEntry]) -> dict[tuple[int, str], int]:
+    """Desired BomItems as ``{(sub_part_pk, reference): quantity}``."""
+    lines: dict[tuple[int, str], int] = {}
+    if pcb is not None:
+        lines[(int(pcb.pk), "")] = 1
+    for entry in entries:
+        for inv_part in entry.inventree_part:
+            key = (int(inv_part.pk), entry.reference or "")
+            # Repeated rows (multiset BOMs) add up instead of overwriting.
+            lines[key] = lines.get(key, 0) + entry.qty
+    return lines
+
+
+@dataclasses.dataclass
+class BomPlan:
+    """Changes that make one assembly's own BomItems match the KiCad BOM."""
+
+    assembly: Part
+    deletes: list = dataclasses.field(default_factory=list)   # (item, reason)
+    updates: list = dataclasses.field(default_factory=list)   # (item, patch)
+    creates: list = dataclasses.field(default_factory=list)   # payload dicts
+
+    def __len__(self) -> int:
+        return len(self.deletes) + len(self.updates) + len(self.creates)
+
+
+class BomSyncInterrupted(RuntimeError):
+    """A BomItem write failed after others of the same sync succeeded."""
+
+
+def plan_bom(
+    api: InvenTreeAPI,
+    assembly: Part,
+    pcb: Part | None,
+    entries: list[BomEntry],
+    *,
+    inherited: bool,
+) -> BomPlan:
+    """Read *assembly*'s BOM and plan the changes to make its own BomItems
+    exactly PCB (optional) + *entries*.  Read-only.
+
+    * a matching line with the wrong ``inherited`` flag or quantity is
+      PATCHed (e.g. a legacy ``<P> Module`` that was set to 'Template');
+    * a line that is no longer wanted is deleted (e.g. the intersection
+      changed because the variant list changed at the same revision);
+    * duplicate lines for the same (sub-part, reference) are deleted.
+
+    The KiCad BOM is the source of truth for these Parts: lines added by
+    hand in InvenTree are deleted too (each deletion is logged as WARNING).
+    Only items whose ``part`` is *assembly* itself are considered:
+    InvenTree's BOM list for a variant also returns the template's
+    inherited lines.  Raises ``requests`` errors (``raise_error=True``: an
+    empty list after an HTTP error would make every line look missing).
+    """
+    desired = _bom_lines(pcb, entries)
+    plan = BomPlan(assembly)
+    seen: set[tuple[int, str]] = set()
+    for item in BomItem.list(api, part=assembly.pk, raise_error=True):
+        if int(getattr(item, "part", assembly.pk)) != int(assembly.pk):
+            continue  # inherited from the template, not ours to change
+        key = (int(item.sub_part), item.reference or "")
+        if key not in desired or key in seen:
+            plan.deletes.append(
+                (item, "duplicate" if key in seen else "not in the KiCad BOM"))
+            continue
+        seen.add(key)
+        patch_data = {}
+        if bool(getattr(item, "inherited", False)) != inherited:
+            patch_data["inherited"] = inherited
+        try:
+            qty_differs = float(getattr(item, "quantity", desired[key])) != float(desired[key])
+        except (TypeError, ValueError):
+            qty_differs = True
+        if qty_differs:
+            patch_data["quantity"] = desired[key]
+        if patch_data:
+            plan.updates.append((item, patch_data))
+    for (sub_part_pk, reference), qty in desired.items():
+        if (sub_part_pk, reference) in seen:
+            continue
+        payload = {
+            "part": assembly.pk,
+            "sub_part": sub_part_pk,
+            "reference": reference,
+            "quantity": qty,
+        }
+        if inherited:
+            payload["inherited"] = True
+        plan.creates.append(payload)
+    return plan
+
+
+def _patch_raises(item, patch_data: dict) -> bool:
+    """True if a PATCH adds to an effective BOM: a higher quantity, or
+    ``inherited`` switched on (the template line reaches its variants)."""
+    if patch_data.get("inherited") is True and not bool(getattr(item, "inherited", False)):
+        return True
+    if "quantity" in patch_data:
+        try:
+            return float(patch_data["quantity"]) > float(getattr(item, "quantity", 0) or 0)
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
+def apply_bom_plans(api: InvenTreeAPI, plans: list[BomPlan]) -> None:
+    """Apply *plans* (template + variants) in passes over all Parts: all
+    deletes, then updates that lower a quantity or switch ``inherited``
+    off, then the other updates, then all creates.
+
+    Why this order: a line that moves between the template and a variant
+    is a delete on one Part and a create on the other (or, for repeated
+    rows of the same reference, a quantity down on one and up on the
+    other).  Lowering first means an interrupted run can leave a line
+    *missing* from a variant's effective BOM, but never counted twice (no doubled quantity that would
+    silently over-order or over-consume).  Every step is idempotent, so a
+    re-run completes the partition.  On a failed write
+    :class:`BomSyncInterrupted` says how far it got.
+    """
+    total = sum(len(p) for p in plans)
+    done = 0
+
+    def _name(plan: BomPlan) -> str:
+        return getattr(plan.assembly, "name", plan.assembly.pk)
+
+    try:
+        for plan in plans:
+            for item, reason in plan.deletes:
+                log.warning("Deleting BomItem sub_part=%s reference=%r from '%s' (%s)",
+                            item.sub_part, item.reference or "", _name(plan), reason)
+                item.delete()
+                done += 1
+        # Updates that only lower what a Part's effective BOM contains go
+        # first (quantity down, inherited True -> False), then the rest.
+        for raising in (False, True):
+            for plan in plans:
+                for item, patch_data in plan.updates:
+                    if _patch_raises(item, patch_data) is raising:
+                        item.save(patch_data)
+                        done += 1
+        for plan in plans:
+            for payload in plan.creates:
+                BomItem.create(api, payload)
+                done += 1
+    except Exception as exc:
+        raise BomSyncInterrupted(
+            f"BOM reconcile interrupted after {done} of {total} change(s): {exc}. "
+            "Lines may be missing from a variant's effective BOM (never "
+            "doubled). The sync is idempotent: re-run it to complete.") from exc
+    for plan in plans:
+        log.info("BOM of '%s' reconciled: %d created, %d updated, %d deleted",
+                 _name(plan), len(plan.creates), len(plan.updates), len(plan.deletes))
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -498,12 +886,35 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Export a KiCad BOM CSV to an InvenTree assembly BOM."
     )
-    parser.add_argument("--csv_file",        required=True,  help="Path to the KiCad BOM CSV")
+    # --csv_file / --pcb_image / --assembly_image are required without
+    # --variants (checked after parsing); in variant mode they are derived.
+    parser.add_argument("--csv_file",        required=False, help="Path to the KiCad BOM CSV (required without --variants)")
     parser.add_argument("--name",            required=True,  help="Module name (e.g. HW-Module-FMTransceiver)")
     parser.add_argument("--version",         required=True,  help="Revision string (e.g. 0.99)")
-    parser.add_argument("--pcb_image",       required=True,  help="PCB render image")
-    parser.add_argument("--assembly_image",  required=True,  help="Assembly render image")
+    parser.add_argument("--pcb_image",       required=False, help="PCB render image (required without --variants)")
+    parser.add_argument("--assembly_image",  required=False, help="Assembly render image (required without --variants)")
     parser.add_argument("--stencil_image",   required=False, help="Stencil paste-layer render (optional)")
+    parser.add_argument(
+        "--variants",
+        default="",
+        help=(
+            "Comma-separated KiCad design variants (e.g. '2m,70cm').  "
+            "Requires --output_dir; BOM CSV, images and attachments are "
+            "read from <output_dir>/<variant>/<stem>-*.  Creates a template "
+            "'<name> Module' plus one variant Part per entry.  Empty = "
+            "classic single-assembly mode."
+        ),
+    )
+    parser.add_argument(
+        "--project_file",
+        default=None,
+        help=(
+            "KiCad project used to validate --variants (default: "
+            "<name>.kicad_pro in the working directory).  If it does not "
+            "exist, only the name rules are checked (the export step has "
+            "already validated the list against the project)."
+        ),
+    )
     parser.add_argument(
         "--output_dir",
         required=False,
@@ -557,11 +968,40 @@ def parse_args() -> argparse.Namespace:
         help="Simulate the sync flow without InvenTree side-effects. "
              "Prints a Would-CREATE/REUSE/SKIP/FAIL report; exit 1 on FAIL.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.variants.strip():
+        if not args.output_dir:
+            parser.error("--variants requires --output_dir")
+    else:
+        missing = [f"--{a}" for a in ("csv_file", "pcb_image", "assembly_image")
+                   if not getattr(args, a)]
+        if missing:
+            parser.error("the following arguments are required: " + ", ".join(missing))
+    return args
+
+
+def _resolve_fab_supplier(api: InvenTreeAPI, raw_name: Optional[str]) -> Optional[Company]:
+    """Get or create the fab supplier Company (never call in dry-run mode)."""
+    # Normalise the --pcb-supplier value: strip whitespace and treat empty
+    # as opt-out (equivalent to --no-pcb-supplier). Otherwise a stray
+    # `--pcb-supplier " "` would have us POST a Company with a blank name.
+    pcb_supplier_name = (raw_name or "").strip() or None
+    if pcb_supplier_name is None:
+        return None
+    fab_supplier = get_or_create_supplier(api, name=pcb_supplier_name)
+    if fab_supplier is None:
+        log.error(
+            "Could not get or create fab supplier %r — proceeding "
+            "without SupplierPart linkage.", pcb_supplier_name)
+    return fab_supplier
 
 
 def main() -> None:
     args = parse_args()
+
+    if args.variants.strip():
+        main_variants(args)
+        return
 
     # Connection settings are read from environment variables by InvenTreeAPI:
     #   INVENTREE_API_HOST  +  INVENTREE_API_TOKEN
@@ -597,7 +1037,12 @@ def main() -> None:
             reporter.record("CREATE", "PCB", f"{args.name} PCB rev {args.version}")
 
         assembly_existing = find_part_by_name_and_revision(api, f"{args.name} Module", args.version)
-        if assembly_existing is not None:
+        if assembly_existing is not None and getattr(assembly_existing, "is_template", False) is True:
+            reporter.record("FAIL", "Assembly", f"{args.name} Module rev {args.version}",
+                            _TEMPLATE_IN_LEGACY_MSG.format(
+                                full_name=f"{args.name} Module", version=args.version,
+                                pk=assembly_existing.pk))
+        elif assembly_existing is not None:
             reporter.record("REUSE", "Assembly", f"{args.name} Module rev {args.version}",
                             f"existing pk={assembly_existing.pk}")
         else:
@@ -646,17 +1091,7 @@ def main() -> None:
     # Resolve fab supplier now (not before the dry-run gate): get_or_create_supplier
     # calls Company.create when the named Company is missing, which would violate
     # the dry-run contract — same bug class as PR #31.
-    fab_supplier: Optional[Company] = None
-    # Normalise the --pcb-supplier value: strip whitespace and treat empty
-    # as opt-out (equivalent to --no-pcb-supplier). Otherwise a stray
-    # `--pcb-supplier " "` would have us POST a Company with a blank name.
-    pcb_supplier_name = (args.pcb_supplier or "").strip() or None
-    if pcb_supplier_name is not None:
-        fab_supplier = get_or_create_supplier(api, name=pcb_supplier_name)
-        if fab_supplier is None:
-            log.error(
-                "Could not get or create fab supplier %r — proceeding "
-                "without SupplierPart linkage.", pcb_supplier_name)
+    fab_supplier = _resolve_fab_supplier(api, args.pcb_supplier)
 
     # Create any parts that don't exist in InvenTree yet
     ensure_parts_exist(api, entries, category_map)
@@ -672,7 +1107,11 @@ def main() -> None:
         api, pcb_cat, args.name, args.version, args.pcb_image,
         fab_supplier=fab_supplier,
     )
-    assembly = create_assembly_part(api, assembly_cat, args.name, args.version, args.assembly_image)
+    try:
+        assembly = create_assembly_part(api, assembly_cat, args.name, args.version, args.assembly_image)
+    except VariantSyncError as exc:
+        print("::error::" + escape_annotation(str(exc)), file=sys.stderr)
+        sys.exit(1)
     stencil  = create_stencil_part(
         api, stencil_cat, args.name, args.version, args.stencil_image,
         fab_supplier=fab_supplier,
@@ -699,6 +1138,358 @@ def main() -> None:
     # surface here as a single aggregated report. Partial syncs still create
     # the PCB / Assembly / BOM (best-effort) — only the per-entry fails count
     # against the exit-code contract.
+    if collector.has_errors():
+        collector.print_summary()
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Variant mode entry point
+# ---------------------------------------------------------------------------
+
+def _validate_variants(raw: str, name: str, project_file: Optional[str]) -> list[str]:
+    """Parse ``--variants`` with the rules of ``variants.py``.
+
+    Validates against the KiCad project when it is available (default
+    ``<name>.kicad_pro`` in the working directory).  Without a project file
+    only the name rules are applied: the export step has already validated
+    the list against the project before producing the output folders.
+    Exits 1 on an invalid list.
+    """
+    pro = Path(project_file or f"{name}.kicad_pro")
+    try:
+        if pro.is_file():
+            available = load_project_variants(pro)
+        else:
+            log.info("Project file %s not found; checking variant names only", pro)
+            available = [v.strip() for v in raw.split(",")]
+        return parse_variants(raw, available)
+    except (VariantError, ValueError, KeyError) as exc:
+        # print, not log: the "ERROR: " log prefix would hide the annotation.
+        print("::error::" + escape_annotation(f"Invalid --variants {raw!r}: {exc}"), file=sys.stderr)
+        sys.exit(1)
+
+
+def _variant_file(output_dir: str, name: str, variant: str, suffix: str) -> Path:
+    """``<output_dir>/<variant>/<file_stem(name, variant)>-<suffix>``."""
+    return Path(output_dir) / variant / f"{file_stem(name, variant)}-{suffix}"
+
+
+def _optional_image(path: Path) -> Optional[str]:
+    """Return *path* as str if it exists, else None (logged: no image)."""
+    if path.is_file():
+        return str(path)
+    log.warning("Image %s not found; Part is created without image", path)
+    return None
+
+
+BOM_CSV_COLUMNS = ("References", "Quantity Per PCB", "Part", "Value", "Footprint", "LCSC", "MOUSER")
+
+
+def _bom_csv_problem(csv_path: Path) -> Optional[str]:
+    """Why *csv_path* is not a usable KiBot BOM, or None.
+
+    A header-only file is valid (every part DNP); a zero-byte file or one
+    without the KiBot BOM header is not, because the reconcile would read it
+    as "empty BOM" and delete every line (the InvenTree step runs even after
+    a failed export).  Only the header is checked, not the rows.
+    """
+    try:
+        with open(csv_path, newline="") as fh:
+            header = next(csv.reader(fh), None)
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        return f"unreadable ({exc})"
+    if not header:
+        return "empty file (no CSV header)"
+    missing = [c for c in BOM_CSV_COLUMNS if c not in header]
+    if missing:
+        return f"missing column(s) {', '.join(missing)}"
+    return None
+
+
+def _load_variant_boms(output_dir: str, name: str, variants: list[str]) -> dict[str, list[BomEntry]]:
+    """Load every variant's BOM CSV.  A missing or malformed CSV aborts
+    (exit 1) before anything is changed in InvenTree."""
+    boms: dict[str, list[BomEntry]] = {}
+    for v in variants:
+        csv_path = _variant_file(output_dir, name, v, "bom.csv")
+        if not csv_path.is_file():
+            print("::error::" + escape_annotation(f"BOM for variant {v!r} not found: {csv_path}"), file=sys.stderr)
+            sys.exit(1)
+        problem = _bom_csv_problem(csv_path)
+        if problem:
+            print("::error::" + escape_annotation(
+                f"BOM for variant {v!r} is not a KiBot BOM CSV: {csv_path}: {problem}"),
+                file=sys.stderr)
+            sys.exit(1)
+        boms[v] = load_bom(str(csv_path))
+    return boms
+
+
+def _match_variant_entries(
+    api: InvenTreeAPI,
+    boms: dict[str, list[BomEntry]],
+    category_map,
+    reporter: Optional[DryRunReporter] = None,
+    collector: Optional[ErrorCollector] = None,
+) -> None:
+    """Resolve InvenTree Parts for all variants with ONE pass over the union.
+
+    Entries are deduplicated by ``bom_key`` (lines shared by several
+    variants are resolved — and, if new, created — once).  The resolved
+    Parts are then copied to the equal entries of every variant, so each
+    variant's full BOM has ``inventree_part`` filled for the cost report
+    and ``minimum_stock``.
+    """
+    representatives: dict[tuple, BomEntry] = {}
+    for entries in boms.values():
+        for e in entries:
+            representatives.setdefault(bom_key(e), e)
+    union = list(representatives.values())
+    log.info("Variant mode: %d unique BOM lines across %d variant(s)",
+             len(union), len(boms))
+
+    ensure_parts_exist(api, union, category_map, reporter=reporter)
+    if reporter is not None:
+        match_supplier_parts(api, union, reporter=reporter)
+    else:
+        match_supplier_parts(api, union, collector=collector)
+
+    for entries in boms.values():
+        for e in entries:
+            rep = representatives[bom_key(e)]
+            if rep is not e:
+                e.inventree_part = list(rep.inventree_part)
+
+
+def _reconcile_variant_boms(api, template, pcb, common, variant_parts, diffs,
+                            collector: ErrorCollector) -> None:
+    """Read and plan every BOM (template + all variants) first; write only if
+    all reads succeeded.  Errors go to *collector* (exit 1 at the end)."""
+    log.info("Template BOM: PCB + %d common line(s)", len(common))
+    try:
+        plans = [plan_bom(api, template, pcb, common, inherited=True)]
+        for v, vpart in variant_parts.items():
+            log.info("Variant %r: %d own line(s) on '%s'", v, len(diffs[v]), vpart.name)
+            plans.append(plan_bom(api, vpart, None, diffs[v], inherited=False))
+    except requests.exceptions.RequestException as exc:
+        collector.add("BomItems", getattr(template, "name", str(template.pk)),
+                      f"reading the BOMs failed ({exc}); no BOM was changed")
+        return
+    try:
+        apply_bom_plans(api, plans)
+    except BomSyncInterrupted as exc:
+        collector.add("BomItems", getattr(template, "name", str(template.pk)), str(exc))
+
+
+def _max_need_entries(boms: dict[str, list[BomEntry]]) -> list[BomEntry]:
+    """One entry per InvenTree Part pk carrying its highest qty over all
+    variants (the full variant BOMs), for a single ``_update_min_stock``."""
+    best: dict[int, BomEntry] = {}
+    for entries in boms.values():
+        for e in entries:
+            for inv_part in e.inventree_part:
+                pk = int(inv_part.pk)
+                if pk not in best or e.qty > best[pk].qty:
+                    best[pk] = dataclasses.replace(e, inventree_part=[inv_part])
+    return list(best.values())
+
+
+def _record_existing(
+    reporter: DryRunReporter, category: str, full_name: str, version: str, existing,
+) -> None:
+    target = f"{full_name} rev {version}"
+    if existing is not None:
+        reporter.record("REUSE", category, target, f"existing pk={existing.pk}")
+    else:
+        reporter.record("CREATE", category, target)
+
+
+def _dry_run_variants(
+    api: InvenTreeAPI,
+    args: argparse.Namespace,
+    variants: list[str],
+    boms: dict[str, list[BomEntry]],
+    category_map,
+    reporter: DryRunReporter,
+) -> None:
+    """Dry-run of the variant flow: record decisions, never create."""
+    name, version = args.name, args.version
+    _match_variant_entries(api, boms, category_map, reporter=reporter)
+
+    find = find_part_by_name_and_revision
+    _record_existing(reporter, "PCB", f"{name} PCB", version,
+                     find(api, f"{name} PCB", version))
+
+    template_name = f"{name} Module"
+    template = find(api, template_name, version)
+    if template is not None and not getattr(template, "is_template", False):
+        reporter.record("FAIL", "Assembly", f"{template_name} rev {version}",
+                        f"existing pk={template.pk} is not a template "
+                        "(would abort with VariantSyncError)")
+    else:
+        _record_existing(reporter, "Assembly", template_name, version, template)
+
+    for v in variants:
+        full_name = variant_part_name(name, v)
+        existing = find(api, full_name, version)
+        variant_of = getattr(existing, "variant_of", None) if existing is not None else None
+        if existing is not None and (
+                template is None or variant_of is None or int(variant_of) != int(template.pk)):
+            reporter.record("FAIL", "Assembly", f"{full_name} rev {version}",
+                            f"existing pk={existing.pk} has variant_of={variant_of}, "
+                            "not the template (would abort with VariantSyncError)")
+        else:
+            _record_existing(reporter, "Assembly", full_name, version, existing)
+
+    svgs = [_variant_file(args.output_dir, name, v, "stencil_top.svg") for v in variants]
+    stencil_names = ([f"{name} SMT Stencil"] if stencils_identical(svgs)
+                     else [variant_stencil_name(name, v) for v in variants])
+    for stencil_name in stencil_names:
+        _record_existing(reporter, "Stencil", stencil_name, version,
+                         find(api, stencil_name, version))
+
+    if template is not None and getattr(template, "is_template", False):
+        try:
+            check_no_orphan_variants(api, template, name, variants, version)
+        except VariantSyncError as exc:
+            reporter.record("FAIL", "Assembly", f"{template_name} rev {version}",
+                            f"{exc} (would abort with VariantSyncError)")
+
+    common, diffs = split_variant_boms(boms)
+    # The exact create/update/delete split needs the resolved Part PKs, which
+    # a dry-run does not have; report the reconcile target per Part instead.
+    reconcile_note = ("reconcile: missing lines created, flag/qty updated, "
+                      "own lines not in this set DELETED")
+    reporter.record("CREATE", "BomItem",
+                    f"{template_name}: PCB + {len(common)} common line(s), inherited",
+                    reconcile_note)
+    for v in variants:
+        reporter.record("CREATE", "BomItem",
+                        f"{variant_part_name(name, v)}: {len(diffs[v])} own line(s)",
+                        reconcile_note)
+
+    reporter.print_report(file=sys.stdout,
+                          title=f"bom_export {name} v{version} (variants: {', '.join(variants)})")
+    if reporter.has_failures():
+        sys.exit(1)
+
+
+def main_variants(args: argparse.Namespace) -> None:
+    """Sync a module with KiCad design variants (``--variants``).
+
+    Creates one shared ``<P> PCB``, a template ``<P> Module`` whose BOM is
+    the PCB plus the lines common to all variants (``inherited=True``), and
+    one variant Part per variant whose own BOM holds only its diff lines.
+    Stencil: one shared ``<P> SMT Stencil`` if the paste layers are equal
+    (ignoring KiCad's timestamps), else one per variant.
+    """
+    name, version = args.name, args.version
+    variants = _validate_variants(args.variants, name, args.project_file)
+    boms = _load_variant_boms(args.output_dir, name, variants)
+    category_map = load_category_map(args.categories)
+
+    def vfile(v: str, suffix: str) -> Path:
+        return _variant_file(args.output_dir, name, v, suffix)
+
+    first = variants[0]
+    api = InvenTreeAPI()
+
+    if args.dry_run:
+        _dry_run_variants(api, args, variants, boms, category_map, DryRunReporter())
+        return
+
+    collector = ErrorCollector()
+    fab_supplier = _resolve_fab_supplier(api, args.pcb_supplier)
+
+    pcb_cat      = get_category_by_name(api, PCB_CATEGORY_NAME)
+    assembly_cat = get_category_by_name(api, ASSEMBLY_CATEGORY_NAME)
+    stencil_cat  = get_category_by_name(api, STENCIL_CATEGORY_NAME)
+
+    # Template + variants first: a conflicting existing Part aborts the sync
+    # before any component Part, PCB, stencil or BomItem is touched.
+    try:
+        template = create_template_part(
+            api, assembly_cat, name, version,
+            _optional_image(vfile(first, "3D_top-with.png")))
+        # Before creating new variant Parts: an aborted run must not leave
+        # a stray variant behind.
+        check_no_orphan_variants(api, template, name, variants, version)
+        variant_parts = {
+            v: create_variant_part(
+                api, assembly_cat, template, name, v, version,
+                _optional_image(vfile(v, "3D_top-with.png")))
+            for v in variants
+        }
+    except VariantSyncError as exc:
+        print("::error::" + escape_annotation(str(exc)), file=sys.stderr)
+        sys.exit(1)
+
+    _match_variant_entries(api, boms, category_map, collector=collector)
+
+    pcb = create_pcb_part(
+        api, pcb_cat, name, version,
+        _optional_image(vfile(first, "3D_top-without.png")),
+        fab_supplier=fab_supplier,
+    )
+
+    shared_stencil = stencils_identical([vfile(v, "stencil_top.svg") for v in variants])
+    stencils: dict[str, Part] = {}
+    if shared_stencil:
+        log.info("Paste layers of all variants are identical: one shared stencil")
+        stencil = create_stencil_part(
+            api, stencil_cat, name, version,
+            _optional_image(vfile(first, "stencil_top.png")),
+            fab_supplier=fab_supplier,
+        )
+        ensure_related_parts(api, pcb, stencil)
+        stencils = {v: stencil for v in variants}
+    else:
+        log.info("Paste layers differ between variants: one stencil per variant")
+        for v in variants:
+            stencils[v] = create_stencil_part(
+                api, stencil_cat, name, version,
+                _optional_image(vfile(v, "stencil_top.png")),
+                fab_supplier=fab_supplier,
+                full_name=variant_stencil_name(name, v),
+            )
+            ensure_related_parts(api, pcb, stencils[v])
+
+    common, diffs = split_variant_boms(boms)
+    # The BOM reconcile deletes lines that are not wanted. A line whose Part
+    # could not be resolved (e.g. a transient API error) would look unwanted,
+    # so with any matching error the BOMs are left untouched for this run.
+    bom_sync = not collector.has_errors()
+    if not bom_sync:
+        log.error("Part matching had errors: BOMs of the template and variant "
+                  "Parts are NOT reconciled in this run (re-run when fixed)")
+    else:
+        _reconcile_variant_boms(api, template, pcb, common, variant_parts, diffs, collector)
+
+    for v in variants:
+        vpart = variant_parts[v]
+        try:
+            generate_cost_report(api, vpart, boms[v])
+        except Exception as exc:
+            log.warning("Cost-report generation failed for %s: %s", vpart.name, exc)
+
+    if args.planned_builds > 0:
+        # One pass over all variants (max wins per Part). Per-variant calls
+        # would let a later variant's stale Part object overwrite a higher
+        # value saved for an earlier one.
+        _update_min_stock(_max_need_entries(boms), args.planned_builds)
+
+    # Attachments: PCB files once (first folder), each variant its own
+    # schematic/BOM/iBOM, the stencil files once per stencil Part.
+    for i, v in enumerate(variants):
+        attach_kibot_outputs(
+            api,
+            pcb if i == 0 else None,
+            variant_parts[v],
+            stencils[v] if (i == 0 or not shared_stencil) else None,
+            str(Path(args.output_dir) / v),
+        )
+
     if collector.has_errors():
         collector.print_summary()
         sys.exit(1)
