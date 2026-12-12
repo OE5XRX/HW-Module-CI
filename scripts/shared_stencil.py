@@ -36,6 +36,7 @@ from variants import escape_annotation, file_stem
 
 STENCIL_SVG = "stencil_top.svg"
 # The paste layers of KiBot's JLCPCB_stencil gerbers (Protel extensions).
+BASE_PASTE_LAYERS = ("-F_Paste.gtp", "-B_Paste.gbp")
 _PASTE_GERBER_RE = re.compile(r"-[FB]_Paste\.g[tb]p$")
 
 # Drawing elements of KiCad's SVG plotter; <title> carries the plot time.
@@ -60,9 +61,13 @@ def gerber_objects(text: str) -> set[tuple]:
 
     Aperture numbers are replaced by their definitions: KiCad only defines
     the apertures a file uses, so the same pad gets another D-code once
-    another pad is missing. Comments (with the creation date) are skipped.
+    another pad is missing. A macro aperture (``%AM``, e.g. KiCad's
+    per-file ``FreePoly0``) carries its macro body, so equal names with
+    different shapes differ. Comments (with the creation date) are skipped.
     Regions (``G36``…``G37``) are one object each.
     """
+    macros: dict[str, str] = {}
+    macro: list[str] | None = None
     apertures: dict[str, str] = {}
     current = ""
     polarity = "D"
@@ -73,8 +78,21 @@ def gerber_objects(text: str) -> set[tuple]:
         line = raw.strip()
         if not line or line.startswith("G04"):
             continue
+        if macro is not None or line.startswith("%AM"):
+            # %AM<name>*, body lines ..., closed by a line ending in "%"
+            macro = (macro or []) + [line]
+            if line.endswith("%") and (len(macro) > 1 or line.endswith("*%")):
+                head, *body = macro
+                name = head[3:].split("*", 1)[0]
+                macros[name] = "".join(body) + head[len(name) + 3:]
+                macro = None
+            continue
         if m := _APERTURE_DEF_RE.match(line):
-            apertures[m.group(1)] = m.group(2)
+            definition = m.group(2)
+            name = definition.split(",", 1)[0]
+            if name in macros:
+                definition += "|" + macros[name]
+            apertures[m.group(1)] = definition
         elif line.startswith("%LP"):
             polarity = line[3:4]
         elif line == "G36*":
@@ -151,8 +169,13 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
     for path in sorted(base_dir.rglob(f"{project}-*")):
         if path.is_file() and _PASTE_GERBER_RE.search(path.name):
             base_gerbers[path.name[len(project):]] = _read_bytes(path)
-    if not base_gerbers:
-        raise StencilError(f"No paste gerbers ({project}-*_Paste.g?p) in {base_dir}")
+    absent = [s for s in BASE_PASTE_LAYERS if s not in base_gerbers]
+    if absent:
+        # KiBot's JLCPCB_stencil plots both sides, an empty file for an
+        # unused side; a missing one would leave that side variant-specific.
+        raise StencilError(
+            f"Base export {base_dir} lacks paste gerber(s) "
+            f"{', '.join(project + s for s in absent)}")
     base_gerber_objs = {s: gerber_objects(b.decode("utf-8", errors="replace"))
                         for s, b in base_gerbers.items()}
 

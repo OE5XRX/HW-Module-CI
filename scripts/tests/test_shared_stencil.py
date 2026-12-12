@@ -90,6 +90,28 @@ def test_gerber_region_is_one_object():
     assert gerber_objects(gerber(FLASH_A)) < objs
 
 
+def _macro_gerber(outline: str) -> str:
+    return (GERBER_HEAD.format(date="x")
+            + "%AMFreePoly0*\n4,1,4," + outline + ",0.000000*\n%\n"
+            + "%ADD10FreePoly0,0.000000*%\nD10*\nX1000Y-1000D03*\nM02*\n")
+
+
+def test_gerber_macro_body_is_part_of_the_aperture():
+    small = "0,0,1,0,1,1,0,1,0,0"
+    big = "0,0,2,0,2,2,0,2,0,0"
+    assert gerber_objects(_macro_gerber(small)) == gerber_objects(_macro_gerber(small))
+    assert gerber_objects(_macro_gerber(small)) != gerber_objects(_macro_gerber(big))
+    assert len(gerber_objects(_macro_gerber(big))) == 1
+
+
+def test_single_line_macro_does_not_swallow_following_lines():
+    text = (GERBER_HEAD.format(date="x") + "%AMDot*1,1,0.5,0,0*%\n"
+            "%ADD10Dot*%\nD10*\nX1Y-1D03*\n%ADD11C,0.1*%\nD11*\nX2Y-2D03*\nM02*\n")
+    objs = gerber_objects(text)
+    assert len(objs) == 2
+    assert any("Dot" in o[2] and "1,1,0.5" in o[2] for o in objs)
+
+
 # ---------------------------------------------------------------------------
 # share_stencil
 # ---------------------------------------------------------------------------
@@ -244,8 +266,10 @@ def test_loose_paste_gerber_with_extra_pad_fails(device_tester):
 
 def test_zip_paste_member_without_base_counterpart_fails(device_tester):
     base, output, _, _ = device_tester
-    (base / "JLCPCB" / f"{P}-B_Paste.gbp").unlink()
-    with pytest.raises(StencilError, match=r"B_Paste\.gbp has no base counterpart"):
+    zip_path = output / "Slot" / "JLCPCB" / f"{P}-Slot-_JLCPCB_compress.zip"
+    with zipfile.ZipFile(zip_path, "a") as z:
+        z.writestr(f"{P}-B_Paste.gtp", gerber(FLASH_A))  # odd extension
+    with pytest.raises(StencilError, match=r"B_Paste\.gtp has no base counterpart"):
         share_stencil(P, base, output, ["default", "Slot"])
 
 
@@ -278,6 +302,13 @@ def test_base_gerber_bytes_copied_verbatim(tmp_path):
     share_stencil(P, base, output, ["2m"])
     with zipfile.ZipFile(d / "JLCPCB" / f"{P}-2m-_JLCPCB_compress.zip") as z:
         assert z.read(f"{P}-F_Paste.gtp") == crlf.encode()
+
+
+def test_base_without_b_paste_fails(device_tester):
+    base, output, _, _ = device_tester
+    (base / "JLCPCB" / f"{P}-B_Paste.gbp").unlink()
+    with pytest.raises(StencilError, match=r"lacks paste gerber\(s\) .*B_Paste\.gbp"):
+        share_stencil(P, base, output, ["default", "Slot"])
 
 
 def test_missing_base_file_fails(tmp_path):
