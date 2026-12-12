@@ -67,8 +67,10 @@ def _units(e: BomEntry) -> list[tuple[tuple, str | None]]:
 
 def bom_units(entries: list[BomEntry]) -> Counter:
     """Multiset of the per-reference units of *entries*.  Two BOMs with
-    equal ``bom_units`` contain the same parts at the same references, no
-    matter how they are grouped into rows."""
+    equal ``bom_units`` contain the same parts at the same references.
+    Grouping into rows does not matter for rows that can be split per
+    reference; a row that cannot (see :func:`_units`) is one unit keyed on
+    its whole reference string."""
     return Counter(key for e in entries for key, _ref in _units(e))
 
 

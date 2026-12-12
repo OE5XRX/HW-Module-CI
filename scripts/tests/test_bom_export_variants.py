@@ -1240,16 +1240,15 @@ def test_interrupted_resync_never_doubles_a_reference(dt, monkeypatch):
     fake = FakeInvenTree()
     argv = variant_argv(dt, "default,Slot", name="DeviceTester")
     run_main(monkeypatch, fake, argv)
-    _template, parts = _set_row_level_partition(fake)
     for fail_after in range(0, 12, 3):
+        _template, parts = _set_row_level_partition(fake)
         fake.fail_creates_after = len(fake.bom_creates) + fail_after
         with pytest.raises(SystemExit):
             run_main(monkeypatch, fake, argv)
         for v, vpart in parts.items():
             units = _effective_units(fake, vpart)
             assert all(n == 1 for n in units.values()), f"{v}: doubled {units}"
-        _set_row_level_partition(fake)
-
-    fake.fail_creates_after = None
-    run_main(monkeypatch, fake, argv)
-    _assert_inherited_plus_own(fake, "DeviceTester", DT_BOMS)
+        # Re-run from exactly this interrupted state
+        fake.fail_creates_after = None
+        run_main(monkeypatch, fake, argv)
+        _assert_inherited_plus_own(fake, "DeviceTester", DT_BOMS)
