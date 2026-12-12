@@ -85,7 +85,8 @@ def gerber_objects(text: str, source: str = "gerber") -> set[tuple]:
     instead of its name. Regions (``G36``…``G37``) are one object each.
 
     Anything this parser cannot resolve safely (incremental or
-    trailing-zero format, coordinates before ``%FS``/``%MO``, step-repeat,
+    trailing-zero format, coordinates before ``%FS``/``%MO``, clear
+    polarity, step-repeat,
     unknown commands, a draw without a current point) raises
     :class:`StencilError` instead of being compared as text.
     """
@@ -148,8 +149,13 @@ def gerber_objects(text: str, source: str = "gerber") -> set[tuple]:
                 # per file, so the same shape can get another name.
                 definition = f"AM[{macros[name]}],{params}"
             apertures[m.group(1)] = (unit, definition)
-        elif line in ("%LPD*%", "%LPC*%"):
-            polarity = line[3]
+        elif line == "%LPD*%":
+            polarity = "D"
+        elif line == "%LPC*%":
+            # Clear polarity erases earlier objects; a subset check on
+            # objects cannot model that (the base could erase a variant
+            # opening). KiCad paste layers never use it.
+            raise fail(lineno, "clear polarity (%LPC) not supported")
         elif line in ("G74*", "G75*"):
             quadrant = line[:3]
         elif _INTERPOLATION_RE.match(line):

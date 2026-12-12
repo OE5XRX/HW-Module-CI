@@ -203,8 +203,6 @@ _MUTATIONS = {
         "X1000000Y-2000000D01", "Y-2000000D01*\nX1100000D01"),
     "flash aperture changed": _REFERENCE.replace(
         "X1000000Y2000000D03*\n", "D11*\nX1000000Y2000000D03*\nD10*\n"),
-    "polarity clear": _REFERENCE.replace(
-        "X1000000Y2000000D03*\n", "%LPC*%\nX1000000Y2000000D03*\n%LPD*%\n"),
 }
 
 
@@ -241,6 +239,7 @@ def test_unit_and_format_are_normalised():
     ("X1Y1D01*\n", "%FSLAX46Y46*%", "%MOMM*%", "current point"),
     ("G36*\nX1Y1D02*\nX2Y2D03*\nG37*\n", "%FSLAX46Y46*%", "%MOMM*%", "inside a region"),
     ("D99*\nX1Y1D03*\n", "%FSLAX46Y46*%", "%MOMM*%", "undefined aperture"),
+    ("%LPC*%\nX1Y1D03*\n%LPD*%\n", "%FSLAX46Y46*%", "%MOMM*%", "clear polarity"),
 ])
 def test_unsafe_gerber_is_rejected(body, fs, mo, match):
     text = (f"{fs}\n{mo}\n%LPD*%\nG01*\n%ADD10C,0.5*%\nD10*\n{body}M02*\n"
