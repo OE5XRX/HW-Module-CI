@@ -108,7 +108,7 @@ Mit Varianten, pro Release-Version (wie heute: InvenTree-Feld `revision` = Relea
   - Hintergrund: InvenTree-BOM-Vererbung (`BomItem.inherited`) fließt nur nach unten und addiert nur. Eine Variante kann eine geerbte Zeile nicht entfernen. Deshalb kommt nicht die KiCad-Basis ans Template, sondern die aus den Varianten berechnete Schnittmenge. So muss nie etwas entfernt werden (DeviceTester `Slot` lässt Teile weg).
   - Teile, die in den Varianten mit unterschiedlicher Menge vorkommen, gehören nicht zur Schnittmenge und kommen bei den Varianten mit ihrer jeweiligen Menge.
 - **`<P> <variant> Module`**: je Variante ein Part mit `variant_of=<Template>`, `assembly`, `trackable` und eigenem 3D-Bild. Seine eigene BOM enthält nur die **Differenz**: Zeilen aus `output/<variant>/<P>-<variant>-bom.csv`, die nicht im Template stehen. Geerbte und eigene Zeilen ergeben zusammen genau die Varianten-BOM. Das wird getestet. Beispiel FM: Template = alles außer U101/FL101, `2m` = SA818V + LFCN-180. Beispiel DeviceTester: `default` = J201–J203, C201, R201–R203, D201, `Slot` = leer.
-- **Stencil**: pro Variante, außer die Paste-Layer sind identisch, dann einer gemeinsam. *(Builder-Call.)*
+- **Stencil**: genau einer pro Revision, `<P> SMT Stencil`, verknüpft mit dem PCB (Änderung 2026-12-12, vorher einer pro Variante bei unterschiedlicher Paste). Der Export plottet die KiCad-Basis zusätzlich ohne Variante und kopiert deren Paste-Lage (Stencil-SVG/-PNG, Paste-Gerber im JLCPCB-Paket) in jeden Variantenordner (`scripts/shared_stencil.py`). Die Basis muss jede Variante abdecken (jede Paste-Öffnung einer Variante steht in der Basis), sonst bricht der Export ab. Ältere Per-Varianten-Stencils werden nur per WARNING gemeldet, nie gelöscht.
 - Für `default` (DeviceTester): Variant-Name `<P> Module (default)` o. ä. *(Builder-Call, Namensform in der Umsetzung festlegen.)*
 - Idempotent wie der Rest des Syncs: Re-Run legt nichts doppelt an. Ein bestehender Nicht-Template-`<P> Module` derselben Revision wird nicht still umgebaut, sondern als Fehler gemeldet.
 
@@ -148,5 +148,4 @@ Jeder Repo-Schritt ist ein eigener PR. CI zuerst, weil die Consumer `@main` zieh
 
 - Exportmechanik (KiBot nativ vs. kicad-cli) nach Spike.
 - Genaue Dateinamens-Infixe und Name des Default-Variant-Parts in InvenTree.
-- Stencil gemeinsam vs. pro Variante (per Paste-Layer-Vergleich).
 - Validierungsdetails der `variants`-Liste.

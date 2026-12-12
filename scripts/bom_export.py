@@ -21,9 +21,7 @@ Required environment variables:
 import argparse
 import csv
 import dataclasses
-import hashlib
 import logging
-import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -390,14 +388,9 @@ def create_stencil_part(
     image: str | None = None,
     *,
     fab_supplier: Optional[Company] = None,
-    full_name: Optional[str] = None,
 ) -> Part:
-    """Create or reuse the ``<name> SMT Stencil`` Part.
-
-    *full_name* overrides the Part name (variant mode, one stencil per
-    variant: see :func:`variant_stencil_name`).
-    """
-    full_name = full_name or f"{name} SMT Stencil"
+    """Create or reuse the ``<name> SMT Stencil`` Part."""
+    full_name = f"{name} SMT Stencil"
     existing = find_part_by_name_and_revision(api, full_name, version)
     if existing is not None:
         log.info("Reusing existing stencil part '%s' rev %s (pk=%s)",
@@ -489,11 +482,31 @@ def check_no_orphan_variants(api: InvenTreeAPI, template: Part, name: str,
             "variants back, and re-run.")
 
 
-def variant_stencil_name(name: str, variant: str) -> str:
-    """InvenTree name of a per-variant stencil (same scheme as the modules)."""
-    if variant == DEFAULT:
-        return f"{name} SMT Stencil (default)"
-    return f"{name} {variant} SMT Stencil"
+def legacy_stencil_names(name: str, variants: list[str]) -> list[str]:
+    """Names of the per-variant stencils earlier syncs created when the
+    variants' paste layers differed (``<P> SMT Stencil (default)``,
+    ``<P> <variant> SMT Stencil``).  Only used to report them."""
+    return [f"{name} SMT Stencil (default)" if v == DEFAULT
+            else f"{name} {v} SMT Stencil" for v in variants]
+
+
+def find_legacy_stencils(api: InvenTreeAPI, name: str, variants: list[str],
+                         version: str) -> list[Part]:
+    """Existing per-variant stencil Parts of revision *version*."""
+    found = (find_part_by_name_and_revision(api, n, version)
+             for n in legacy_stencil_names(name, variants))
+    return [p for p in found if p is not None]
+
+
+def warn_legacy_stencils(legacy: list[Part], version: str) -> None:
+    """Log the per-variant stencils for manual cleanup; never delete them
+    (they may have stock, orders or attachments that need a human)."""
+    if legacy:
+        log.warning(
+            "Obsolete per-variant SMT Stencil Part(s) from an earlier sync: %s. "
+            "All variants now share one stencil; check stock, orders and "
+            "attachments, then delete them in InvenTree by hand.",
+            ", ".join(f"{p.name} rev {version} (pk={p.pk})" for p in legacy))
 
 
 def create_template_part(
@@ -581,34 +594,6 @@ def create_variant_part(
     log.info("Created variant part '%s' rev %s (pk=%s, variant_of=%s)",
              full_name, version, part.pk, template.pk)
     return part
-
-
-# KiCad writes the plot time into the SVG title
-# (`<title>SVG Image created as …-F_Paste.svg date 2026-12-10T10:00:00 </title>`),
-# so two plots of the same paste layer are never byte-identical.
-_SVG_DATE_RE = re.compile(r"date \d{4}-\d{2}-\d{2}T[0-9:.+-]+")
-
-
-def stencils_identical(paths: list[Path]) -> bool:
-    """True if all stencil SVGs are equal after removing KiCad's timestamps.
-
-    A missing file counts as "not identical" (falls back to one stencil per
-    variant, which is never wrong, only more parts).
-    """
-    first: Optional[str] = None
-    for path in paths:
-        try:
-            text = Path(path).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            log.warning("Cannot read stencil %s (%s); treating stencils as different",
-                        path, exc)
-            return False
-        digest = hashlib.sha256(_SVG_DATE_RE.sub("date", text).encode()).hexdigest()
-        if first is None:
-            first = digest
-        elif digest != first:
-            return False
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -1342,12 +1327,12 @@ def _dry_run_variants(
         else:
             _record_existing(reporter, "Assembly", full_name, version, existing)
 
-    svgs = [_variant_file(args.output_dir, name, v, "stencil_top.svg") for v in variants]
-    stencil_names = ([f"{name} SMT Stencil"] if stencils_identical(svgs)
-                     else [variant_stencil_name(name, v) for v in variants])
-    for stencil_name in stencil_names:
-        _record_existing(reporter, "Stencil", stencil_name, version,
-                         find(api, stencil_name, version))
+    _record_existing(reporter, "Stencil", f"{name} SMT Stencil", version,
+                     find(api, f"{name} SMT Stencil", version))
+    for old in find_legacy_stencils(api, name, variants, version):
+        reporter.record("SKIP", "Stencil", f"{old.name} rev {version}",
+                        f"existing pk={old.pk}, obsolete per-variant stencil: "
+                        "delete by hand")
 
     if template is not None and getattr(template, "is_template", False):
         try:
@@ -1381,8 +1366,10 @@ def main_variants(args: argparse.Namespace) -> None:
     Creates one shared ``<P> PCB``, a template ``<P> Module`` whose BOM is
     the PCB plus the lines common to all variants (``inherited=True``), and
     one variant Part per variant whose own BOM holds only its diff lines.
-    Stencil: one shared ``<P> SMT Stencil`` if the paste layers are equal
-    (ignoring KiCad's timestamps), else one per variant.
+    Stencil: one shared ``<P> SMT Stencil``, linked to the PCB.  The export
+    (``shared_stencil.py``) made every variant's stencil the base design's,
+    so its files come from the first folder.  Per-variant stencils of
+    earlier syncs are only reported (WARNING), never deleted.
     """
     name, version = args.name, args.version
     variants = _validate_variants(args.variants, name, args.project_file)
@@ -1433,27 +1420,13 @@ def main_variants(args: argparse.Namespace) -> None:
         fab_supplier=fab_supplier,
     )
 
-    shared_stencil = stencils_identical([vfile(v, "stencil_top.svg") for v in variants])
-    stencils: dict[str, Part] = {}
-    if shared_stencil:
-        log.info("Paste layers of all variants are identical: one shared stencil")
-        stencil = create_stencil_part(
-            api, stencil_cat, name, version,
-            _optional_image(vfile(first, "stencil_top.png")),
-            fab_supplier=fab_supplier,
-        )
-        ensure_related_parts(api, pcb, stencil)
-        stencils = {v: stencil for v in variants}
-    else:
-        log.info("Paste layers differ between variants: one stencil per variant")
-        for v in variants:
-            stencils[v] = create_stencil_part(
-                api, stencil_cat, name, version,
-                _optional_image(vfile(v, "stencil_top.png")),
-                fab_supplier=fab_supplier,
-                full_name=variant_stencil_name(name, v),
-            )
-            ensure_related_parts(api, pcb, stencils[v])
+    stencil = create_stencil_part(
+        api, stencil_cat, name, version,
+        _optional_image(vfile(first, "stencil_top.png")),
+        fab_supplier=fab_supplier,
+    )
+    ensure_related_parts(api, pcb, stencil)
+    warn_legacy_stencils(find_legacy_stencils(api, name, variants, version), version)
 
     common, diffs = split_variant_boms(boms)
     # The BOM reconcile deletes lines that are not wanted. A line whose Part
@@ -1479,14 +1452,14 @@ def main_variants(args: argparse.Namespace) -> None:
         # value saved for an earlier one.
         _update_min_stock(_max_need_entries(boms), args.planned_builds)
 
-    # Attachments: PCB files once (first folder), each variant its own
-    # schematic/BOM/iBOM, the stencil files once per stencil Part.
+    # Attachments: PCB and stencil files once (first folder), each variant
+    # its own schematic/BOM/iBOM.
     for i, v in enumerate(variants):
         attach_kibot_outputs(
             api,
             pcb if i == 0 else None,
             variant_parts[v],
-            stencils[v] if (i == 0 or not shared_stencil) else None,
+            stencil if i == 0 else None,
             str(Path(args.output_dir) / v),
         )
 

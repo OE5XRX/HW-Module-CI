@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""
+Give every design variant of a module the same SMT stencil.
+
+One stencil per module revision is enough for all variants: KiBot removes
+the paste of a variant's DNP parts, so each variant folder would otherwise
+carry its own stencil. The shared stencil is the paste layer of the KiCad
+base design (exported without a variant into a separate folder), which
+holds every pad that is fitted in at least one variant as long as the base
+fits every part. That is checked: a variant paste opening the base lacks
+is a hard error, because a stencil without it would leave a fitted part
+without paste.
+
+Replaced in ``output/<variant>/`` (names and paths stay as they are):
+
+* ``<stem>-stencil_top.svg`` (the PNG is rendered from it afterwards),
+* the paste gerbers (``*-F_Paste.gtp``, ``*-B_Paste.gbp``) inside the
+  JLCPCB package ZIP(s) and any loose copy.
+
+Everything is checked before the first file is written.
+
+CLI (after the per-variant rename, before the stencil PNG):
+  python3 scripts/shared_stencil.py --project <P> --base-dir _stencil \
+      --output-dir output <variant>...
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import sys
+import zipfile
+from pathlib import Path
+
+from variants import escape_annotation, file_stem
+
+STENCIL_SVG = "stencil_top.svg"
+# The paste layers of KiBot's JLCPCB_stencil gerbers (Protel extensions).
+_PASTE_GERBER_RE = re.compile(r"-[FB]_Paste\.g[tb]p$")
+
+# Drawing elements of KiCad's SVG plotter; <title> carries the plot time.
+_SVG_ELEMENT_RE = re.compile(
+    r"<(?:path|circle|ellipse|rect|line|polyline|polygon)\b[^>]*>")
+_APERTURE_DEF_RE = re.compile(r"^%ADD(\d+)(.*)\*%$")
+_APERTURE_SELECT_RE = re.compile(r"^(?:G54)?D(\d+)\*$")
+_OPERATION_RE = re.compile(r"^((?:[XYIJ]-?\d+)*)(D0[123])\*$")
+
+
+class StencilError(RuntimeError):
+    """The shared stencil cannot be built (missing file or missing pad)."""
+
+
+def svg_objects(text: str) -> set[str]:
+    """The drawing elements of a KiCad SVG plot, without the timestamp."""
+    return set(_SVG_ELEMENT_RE.findall(text))
+
+
+def gerber_objects(text: str) -> set[tuple]:
+    """The drawn objects of a gerber as comparable tuples.
+
+    Aperture numbers are replaced by their definitions: KiCad only defines
+    the apertures a file uses, so the same pad gets another D-code once
+    another pad is missing. Comments (with the creation date) are skipped.
+    Regions (``G36``…``G37``) are one object each.
+    """
+    apertures: dict[str, str] = {}
+    current = ""
+    polarity = "D"
+    point = ""
+    region: list[str] | None = None
+    objects: set[tuple] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("G04"):
+            continue
+        if m := _APERTURE_DEF_RE.match(line):
+            apertures[m.group(1)] = m.group(2)
+        elif line.startswith("%LP"):
+            polarity = line[3:4]
+        elif line == "G36*":
+            region = []
+        elif line == "G37*":
+            objects.add(("region", polarity, tuple(region or ())))
+            region = None
+        elif region is not None:
+            region.append(line)
+        elif m := _APERTURE_SELECT_RE.match(line):
+            current = apertures.get(m.group(1), "D" + m.group(1))
+        elif m := _OPERATION_RE.match(line):
+            coord, op = m.groups()
+            if op == "D03":
+                objects.add(("flash", polarity, current, coord))
+            elif op == "D01":
+                objects.add(("draw", polarity, current, point, coord))
+            point = coord
+    return objects
+
+
+def _read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise StencilError(f"Cannot read {path}: {exc}") from exc
+
+
+def _missing_message(variant: str, where: str, count: int) -> str:
+    return (
+        f"Variant '{variant}': {where} has {count} paste opening(s) that the "
+        "KiCad base design does not have. The shared stencil is the base "
+        "design's paste layer, so every part fitted in any variant must be "
+        "fitted in the base design (variants may only mark parts DNP). "
+        "Fit the part in the base design and set DNP in the variants that "
+        "leave it out.")
+
+
+def _paste_targets(variant_dir: Path) -> tuple[list[Path], list[Path]]:
+    """ZIPs and loose files in *variant_dir* that carry paste gerbers."""
+    zips = sorted(variant_dir.rglob("*.zip"))
+    loose = sorted(p for p in variant_dir.rglob("*")
+                   if p.is_file() and _PASTE_GERBER_RE.search(p.name))
+    return zips, loose
+
+
+def share_stencil(project: str, base_dir: Path, output_dir: Path,
+                  variants: list[str]) -> None:
+    """Replace every variant's stencil with the base design's stencil.
+
+    Raises :class:`StencilError` (before any change) if a base file is
+    missing, a variant lacks a paste gerber, or a variant has a paste
+    opening the base does not have.
+    """
+    base_dir, output_dir = Path(base_dir), Path(output_dir)
+    base_svg_path = base_dir / f"{project}-{STENCIL_SVG}"
+    base_svg = _read(base_svg_path)
+    base_svg_objs = svg_objects(base_svg)
+
+    # Paste layer suffix ("-F_Paste.gtp") -> base gerber text
+    base_gerbers: dict[str, str] = {}
+    for path in sorted(base_dir.rglob(f"{project}-*")):
+        if path.is_file() and _PASTE_GERBER_RE.search(path.name):
+            base_gerbers[path.name[len(project):]] = _read(path)
+    if not base_gerbers:
+        raise StencilError(f"No paste gerbers ({project}-*_Paste.g?p) in {base_dir}")
+    base_gerber_objs = {s: gerber_objects(t) for s, t in base_gerbers.items()}
+
+    def paste_suffix(name: str) -> str | None:
+        return next((s for s in base_gerbers if name.endswith(s)), None)
+
+    # Check everything first ...
+    plan: list[tuple[Path, list[Path], list[Path]]] = []
+    for v in variants:
+        vdir = output_dir / v
+        svg_path = vdir / f"{file_stem(project, v)}-{STENCIL_SVG}"
+        missing = svg_objects(_read(svg_path)) - base_svg_objs
+        if missing:
+            raise StencilError(_missing_message(v, str(svg_path), len(missing)))
+
+        zips, loose = _paste_targets(vdir)
+        found: set[str] = set()
+        for zip_path in zips:
+            with zipfile.ZipFile(zip_path) as z:
+                for name in z.namelist():
+                    s = paste_suffix(name)
+                    if s is None:
+                        continue
+                    found.add(s)
+                    text = z.read(name).decode("utf-8", errors="replace")
+                    extra = gerber_objects(text) - base_gerber_objs[s]
+                    if extra:
+                        raise StencilError(_missing_message(
+                            v, f"{zip_path}:{name}", len(extra)))
+        for path in loose:
+            s = paste_suffix(path.name)
+            if s is None:
+                raise StencilError(f"Variant '{v}': {path} has no base counterpart")
+            found.add(s)
+            extra = gerber_objects(_read(path)) - base_gerber_objs[s]
+            if extra:
+                raise StencilError(_missing_message(v, str(path), len(extra)))
+        absent = sorted(set(base_gerbers) - found)
+        if absent:
+            raise StencilError(
+                f"Variant '{v}': no paste gerber {', '.join(absent)} in {vdir} "
+                "(expected inside the JLCPCB package)")
+        plan.append((svg_path, zips, loose))
+
+    # ... then replace.
+    for svg_path, zips, loose in plan:
+        shutil.copyfile(base_svg_path, svg_path)
+        for path in loose:
+            path.write_text(base_gerbers[paste_suffix(path.name)], encoding="utf-8")
+        for zip_path in zips:
+            _replace_in_zip(zip_path, base_gerbers, paste_suffix)
+
+
+def _replace_in_zip(zip_path: Path, base_gerbers: dict[str, str], paste_suffix) -> None:
+    """Rewrite *zip_path* with its paste members replaced, order kept."""
+    tmp = zip_path.with_name(zip_path.name + ".tmp")
+    with zipfile.ZipFile(zip_path) as src, \
+            zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            s = paste_suffix(info.filename)
+            data = base_gerbers[s].encode("utf-8") if s else src.read(info)
+            dst.writestr(info, data)
+    tmp.replace(zip_path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    parser.add_argument("--project", required=True, help="KiCad project basename")
+    parser.add_argument("--base-dir", required=True, type=Path,
+                        help="KiBot stencil export of the base design (no variant)")
+    parser.add_argument("--output-dir", required=True, type=Path,
+                        help="folder holding output/<variant>/")
+    parser.add_argument("variants", nargs="+", help="variant names")
+    args = parser.parse_args(argv)
+    try:
+        share_stencil(args.project, args.base_dir, args.output_dir, args.variants)
+    except StencilError as exc:
+        print(f"::error::{escape_annotation(str(exc))}", file=sys.stderr)
+        return 1
+    print(f"Shared stencil (base design) written to: {', '.join(args.variants)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

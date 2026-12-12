@@ -34,6 +34,7 @@ jobs:
             scripts/compute_next_version.py \
             scripts/archive_previous_major.py \
             scripts/variants.py \
+            scripts/shared_stencil.py \
             scripts/kibot_variant_run.py
           python3 -m py_compile scripts/inventree_sync/*.py
 

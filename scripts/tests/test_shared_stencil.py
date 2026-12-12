@@ -1,0 +1,227 @@
+"""Tests for scripts/shared_stencil.py."""
+from __future__ import annotations
+
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from shared_stencil import (  # noqa: E402
+    StencilError,
+    gerber_objects,
+    share_stencil,
+    svg_objects,
+)
+
+SCRIPT = Path(__file__).resolve().parents[1] / "shared_stencil.py"
+
+P = "DeviceTester"
+
+PAD_A = '<path style="fill:#000000; stroke:none;" d="M 1,1 2,1 2,2 1,2 Z"/>'
+PAD_B = '<path style="fill:#000000; stroke:none;" d="M 5,5 6,5 6,6 5,6 Z"/>'
+PAD_C = '<path style="fill:#000000; stroke:none;" d="M 9,9 9.5,9 9.5,9.5 9,9.5 Z"/>'
+
+
+def svg(*elements: str, date: str = "2026-12-10T10:00:00") -> str:
+    return (
+        '<?xml version="1.0" standalone="no"?>\n'
+        f"<title>SVG Image created as x-F_Paste.svg date {date} </title>\n"
+        '<g style="fill:#000000;">\n' + "\n".join(elements) + "\n</g>\n</svg>\n"
+    )
+
+
+GERBER_HEAD = (
+    "G04 #@! TF.CreationDate,{date}*\n"
+    "%FSLAX46Y46*%\n"
+    "G04 Created by KiCad date {date}*\n"
+    "%MOMM*%\n%LPD*%\nG01*\n"
+    "G04 APERTURE LIST*\n"
+)
+FLASH_A = ("R,1.240000X0.600000", "X172679000Y-93116000D03*")
+FLASH_B = ("R,0.300000X1.240000", "X172679000Y-91166000D03*")
+REGION = "G36*\nX1000Y-1000D02*\nX2000Y-1000D01*\nX2000Y-2000D01*\nX1000Y-1000D01*\nG37*\n"
+
+
+def gerber(*flashes: tuple[str, str], region: bool = False,
+           date: str = "2026-12-10T10:00:00+00:00") -> str:
+    """A KiCad-style paste gerber; aperture numbers depend on the flash set,
+    like KiCad (only used apertures are defined, numbered from D10)."""
+    defs = list(dict.fromkeys(d for d, _ in flashes))
+    out = GERBER_HEAD.format(date=date)
+    out += "".join(f"%ADD{10 + i}{d}*%\n" for i, d in enumerate(defs))
+    out += "G04 APERTURE END LIST*\n"
+    for d, coord in flashes:
+        out += f"D{10 + defs.index(d)}*\n{coord}\n"
+    if region:
+        out += REGION
+    return out + "M02*\n"
+
+
+# ---------------------------------------------------------------------------
+# Object extraction
+# ---------------------------------------------------------------------------
+
+def test_svg_objects_ignore_timestamp_and_order():
+    a = svg(PAD_A, PAD_B, date="2026-12-10T10:00:00")
+    b = svg(PAD_B, PAD_A, date="2026-12-12T07:05:10")
+    assert svg_objects(a) == svg_objects(b) == {PAD_A, PAD_B}
+
+
+def test_gerber_objects_independent_of_aperture_numbering():
+    # Without FLASH_A, KiCad numbers FLASH_B's aperture D10 instead of D11.
+    both = gerber_objects(gerber(FLASH_A, FLASH_B))
+    only_b = gerber_objects(gerber(FLASH_B))
+    assert only_b < both
+    assert len(both) == 2
+
+
+def test_gerber_objects_ignore_timestamps():
+    assert gerber_objects(gerber(FLASH_A, date="2026-12-10T10:00:00+00:00")) == \
+        gerber_objects(gerber(FLASH_A, date="2026-12-12T07:05:10+00:00"))
+
+
+def test_gerber_region_is_one_object():
+    objs = gerber_objects(gerber(FLASH_A, region=True))
+    assert len(objs) == 2
+    assert gerber_objects(gerber(FLASH_A)) < objs
+
+
+# ---------------------------------------------------------------------------
+# share_stencil
+# ---------------------------------------------------------------------------
+
+def make_base(root: Path, paste_svg: str, f_paste: str, b_paste: str | None = None) -> Path:
+    base = root / "_stencil"
+    (base / "JLCPCB").mkdir(parents=True)
+    (base / f"{P}-stencil_top.svg").write_text(paste_svg)
+    (base / "JLCPCB" / f"{P}-F_Paste.gtp").write_text(f_paste)
+    (base / "JLCPCB" / f"{P}-B_Paste.gbp").write_text(b_paste or gerber())
+    return base
+
+
+def make_variant(output: Path, variant: str, paste_svg: str, f_paste: str,
+                 b_paste: str | None = None) -> Path:
+    stem = P if variant == "default" else f"{P}-{variant}"
+    d = output / variant
+    (d / "JLCPCB").mkdir(parents=True)
+    (d / f"{stem}-stencil_top.svg").write_text(paste_svg)
+    (d / f"{stem}-bom.csv").write_text(f"bom of {variant}\n")
+    with zipfile.ZipFile(d / "JLCPCB" / f"{stem}-_JLCPCB_compress.zip", "w") as z:
+        z.writestr(f"{P}-F_Cu.gtl", f"copper of {variant}\n")
+        z.writestr(f"{P}-F_Paste.gtp", f_paste)
+        z.writestr(f"{P}-B_Paste.gbp", b_paste or gerber())
+        z.writestr(f"{P}-PTH.drl", "drill\n")
+    return d
+
+
+def zip_members(path: Path) -> dict[str, str]:
+    with zipfile.ZipFile(path) as z:
+        return {n: z.read(n).decode() for n in z.namelist()}
+
+
+@pytest.fixture
+def device_tester(tmp_path):
+    """default fits everything; Slot drops PAD_B (KiBot removes DNP paste)."""
+    base_svg = svg(PAD_A, PAD_B, date="2026-12-12T07:00:00")
+    base_gtp = gerber(FLASH_A, FLASH_B, region=True, date="2026-12-12T07:00:00+00:00")
+    base = make_base(tmp_path, base_svg, base_gtp)
+    output = tmp_path / "output"
+    make_variant(output, "default", svg(PAD_A, PAD_B), gerber(FLASH_A, FLASH_B, region=True))
+    make_variant(output, "Slot", svg(PAD_A), gerber(FLASH_A))
+    return base, output, base_svg, base_gtp
+
+
+def test_every_variant_gets_the_base_stencil(device_tester):
+    base, output, base_svg, base_gtp = device_tester
+    share_stencil(P, base, output, ["default", "Slot"])
+
+    for v, stem in (("default", P), ("Slot", f"{P}-Slot")):
+        d = output / v
+        assert (d / f"{stem}-stencil_top.svg").read_text() == base_svg
+        members = zip_members(d / "JLCPCB" / f"{stem}-_JLCPCB_compress.zip")
+        assert members[f"{P}-F_Paste.gtp"] == base_gtp
+        assert members[f"{P}-B_Paste.gbp"] == gerber()
+        # Everything else in the package stays variant-specific
+        assert members[f"{P}-F_Cu.gtl"] == f"copper of {v}\n"
+        assert members[f"{P}-PTH.drl"] == "drill\n"
+        assert list(members) == [f"{P}-F_Cu.gtl", f"{P}-F_Paste.gtp",
+                                 f"{P}-B_Paste.gbp", f"{P}-PTH.drl"]
+        assert (d / f"{stem}-bom.csv").read_text() == f"bom of {v}\n"
+
+
+def test_idempotent(device_tester):
+    base, output, _, _ = device_tester
+    share_stencil(P, base, output, ["default", "Slot"])
+    before = {p: p.read_bytes() for p in output.rglob("*") if p.is_file()}
+    share_stencil(P, base, output, ["default", "Slot"])
+    assert {p: p.read_bytes() for p in output.rglob("*") if p.is_file()} == before
+
+
+def test_variant_svg_pad_missing_from_base_fails(tmp_path):
+    base = make_base(tmp_path, svg(PAD_A), gerber(FLASH_A))
+    output = tmp_path / "output"
+    make_variant(output, "2m", svg(PAD_A), gerber(FLASH_A))
+    seventy = make_variant(output, "70cm", svg(PAD_A, PAD_C), gerber(FLASH_A))
+    original = (seventy / f"{P}-70cm-stencil_top.svg").read_text()
+
+    with pytest.raises(StencilError, match=r"70cm.*stencil_top\.svg.*1 paste"):
+        share_stencil(P, base, output, ["2m", "70cm"])
+    # Checked before anything is replaced
+    assert (seventy / f"{P}-70cm-stencil_top.svg").read_text() == original
+
+
+def test_variant_gerber_pad_missing_from_base_fails(tmp_path):
+    base = make_base(tmp_path, svg(PAD_A), gerber(FLASH_A))
+    output = tmp_path / "output"
+    make_variant(output, "2m", svg(PAD_A), gerber(FLASH_A, FLASH_B))
+    with pytest.raises(StencilError, match=r"2m.*F_Paste\.gtp"):
+        share_stencil(P, base, output, ["2m"])
+
+
+def test_missing_base_file_fails(tmp_path):
+    base = make_base(tmp_path, svg(PAD_A), gerber(FLASH_A))
+    (base / f"{P}-stencil_top.svg").unlink()
+    output = tmp_path / "output"
+    make_variant(output, "2m", svg(PAD_A), gerber(FLASH_A))
+    with pytest.raises(StencilError, match="stencil_top.svg"):
+        share_stencil(P, base, output, ["2m"])
+
+
+def test_variant_without_paste_gerber_fails(tmp_path):
+    base = make_base(tmp_path, svg(PAD_A), gerber(FLASH_A))
+    output = tmp_path / "output"
+    d = make_variant(output, "2m", svg(PAD_A), gerber(FLASH_A))
+    zip_path = d / "JLCPCB" / f"{P}-2m-_JLCPCB_compress.zip"
+    zip_path.unlink()
+    with zipfile.ZipFile(zip_path, "w") as z:
+        z.writestr(f"{P}-F_Cu.gtl", "copper\n")
+    with pytest.raises(StencilError, match=r"2m.*F_Paste\.gtp"):
+        share_stencil(P, base, output, ["2m"])
+
+
+def test_cli_error_annotation(tmp_path):
+    base = make_base(tmp_path, svg(PAD_A), gerber(FLASH_A))
+    output = tmp_path / "output"
+    make_variant(output, "2m", svg(PAD_A, PAD_C), gerber(FLASH_A))
+    res = subprocess.run(
+        [sys.executable, str(SCRIPT), "--project", P, "--base-dir", str(base),
+         "--output-dir", str(output), "2m"],
+        capture_output=True, text=True)
+    assert res.returncode == 1
+    lines = res.stderr.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("::error::")
+    assert "70cm" not in lines[0] and "2m" in lines[0]
+
+
+def test_cli_success(device_tester):
+    base, output, base_svg, _ = device_tester
+    res = subprocess.run(
+        [sys.executable, str(SCRIPT), "--project", P, "--base-dir", str(base),
+         "--output-dir", str(output), "default", "Slot"],
+        capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert (output / "Slot" / f"{P}-Slot-stencil_top.svg").read_text() == base_svg
