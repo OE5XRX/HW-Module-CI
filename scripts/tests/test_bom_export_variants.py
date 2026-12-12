@@ -28,7 +28,7 @@ from bom_export import (  # noqa: E402
     populate_bom,
     variant_part_name,
 )
-from inventree_sync.variants_bom import bom_key  # noqa: E402
+from inventree_sync.variants_bom import bom_key, split_references  # noqa: E402
 from variants import file_stem  # noqa: E402
 
 CSV_HEADER = (
@@ -189,6 +189,8 @@ class FakeInvenTree:
             if reporter is not None:
                 reporter.record("CREATE", "Parts", e.reference)
                 continue
+            if not (e.lcsc or e.mouser):
+                continue  # like ensure_parts_exist: no SKU, no Part
             key = (e.lcsc + e.mouser)[0]
             if key not in self.component_parts:
                 cp = MagicMock()
@@ -377,6 +379,36 @@ def test_template_and_variants_created(fm, monkeypatch):
     assert st0.name == "FMTransceiver SMT Stencil" and st1 is None
 
 
+def _per_reference(lines) -> Counter:
+    """``(sub_part, reference, qty)`` BomItems -> multiset of
+    ``(sub_part, single reference, qty per reference)``."""
+    units = Counter()
+    for sub, ref, qty in lines:
+        refs = split_references(ref)
+        if refs and qty % len(refs) == 0 and not any("-" in r for r in refs):
+            for r in refs:
+                units[(sub, r, qty // len(refs))] += 1
+        else:  # like variants_bom._units: compared as a whole line
+            units[(sub, ref, qty)] += 1
+    return units
+
+
+def _assert_inherited_plus_own(fake, name, boms):
+    """Per variant: the template's lines + the variant's own lines are
+    exactly its KiCad BOM, compared per reference (not per row)."""
+    template = fake.by_name(f"{name} Module")
+    pcb = fake.by_name(f"{name} PCB")
+    inherited = [(i["sub_part"], i["reference"], i["quantity"])
+                 for i in fake.items_for(template) if i["sub_part"] != pcb.pk]
+    assert all(i.get("inherited") for i in fake.items_for(template))
+    for v, rows in boms.items():
+        own = [(i["sub_part"], i["reference"], i["quantity"])
+               for i in fake.items_for(fake.by_name(variant_part_name(name, v)))]
+        expected = [(fake.component_parts[lcsc or mouser].pk, ref, qty)
+                    for ref, _val, qty, lcsc, mouser in rows if lcsc or mouser]
+        assert _per_reference(inherited + own) == _per_reference(expected), v
+
+
 def test_inherited_plus_own_reconstruct_each_variant(tmp_path, monkeypatch):
     """Review Focus 1 at integration level: regrouped C1,C2 line."""
     monkeypatch.chdir(tmp_path)
@@ -388,17 +420,10 @@ def test_inherited_plus_own_reconstruct_each_variant(tmp_path, monkeypatch):
     out = make_output(tmp_path, "Mod", boms)
     fake = FakeInvenTree()
     run_main(monkeypatch, fake, variant_argv(out, "a,b", name="Mod"))
-
+    _assert_inherited_plus_own(fake, "Mod", boms)
+    # C1 is common although a groups it with C2
     template = fake.by_name("Mod Module")
-    pcb = fake.by_name("Mod PCB")
-    inherited = [(i["sub_part"], i["reference"], i["quantity"])
-                 for i in fake.items_for(template) if i["sub_part"] != pcb.pk]
-    for v, rows in boms.items():
-        own = [(i["sub_part"], i["reference"], i["quantity"])
-               for i in fake.items_for(fake.by_name(f"Mod {v} Module"))]
-        expected = [(fake.component_parts[lcsc].pk, ref, qty)
-                    for ref, _val, qty, lcsc, _m in rows]
-        assert sorted(inherited + own) == sorted(expected)
+    assert ("C1525", "C1") in _lines(fake, template)
 
 
 def test_rerun_is_idempotent(fm, monkeypatch):
@@ -1134,3 +1159,135 @@ def test_interrupted_move_variant_to_template_never_doubles(fm, monkeypatch):
         "FMTransceiver PCB", "C1525", "C17414", "C3001504", "139-LFCN-180"}
     for v in ("2m", "70cm"):
         assert _lines(fake, fake.by_name(f"FMTransceiver {v} Module")) == {}
+
+
+# ---------------------------------------------------------------------------
+# Per-reference split: DeviceTester v2.0 (default + Slot)
+# ---------------------------------------------------------------------------
+
+def _dt(ref, value, lcsc="", mouser=""):
+    return (ref, value, len(ref.split()), lcsc, mouser)
+
+
+DT_BOMS = {
+    "default": [
+        _dt("C101 C201 C301", "100u", "C132558"), _dt("D101 D201 D301", "LED", "C84256"),
+        _dt("J303", "Conn_01x02_Pin"), _dt("J202", "Conn_01x04", "C2691448"),
+        _dt("J203", "Conn_02x10", mouser="798-PCN1020P254DS72"),
+        _dt("J302", "Conn_02x10", mouser="798-PCN10C20S254DS72"),
+        _dt("J101", "Screw_Terminal", "C5349557"), _dt("J201 J301", "USB_C", "C2988369"),
+        _dt("R203 R303", "1k", "C17513"), _dt("R101", "2k2", "C17520"),
+        _dt("R201 R202 R301 R302", "5k1", "C27834"),
+    ],
+    "Slot": [
+        _dt("C101 C301", "100u", "C132558"), _dt("D101 D301", "LED", "C84256"),
+        _dt("J303", "Conn_01x02_Pin"),
+        _dt("J302", "Conn_02x10", mouser="798-PCN10C20S254DS72"),
+        _dt("J101", "Screw_Terminal", "C5349557"), _dt("J301", "USB_C", "C2988369"),
+        _dt("R303", "1k", "C17513"), _dt("R101", "2k2", "C17520"),
+        _dt("R301 R302", "5k1", "C27834"),
+    ],
+}
+
+
+@pytest.fixture
+def dt(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    return make_output(tmp_path, "DeviceTester", DT_BOMS)
+
+
+def _effective_units(fake, part) -> Counter:
+    """Per-reference units of a Part's effective BOM (own + inherited)."""
+    lines = [(b["sub_part"], b["reference"], b["quantity"]) for b in fake.bom
+             if b["part"] == part.pk
+             or (b["part"] == getattr(part, "variant_of", None) and b.get("inherited"))]
+    return _per_reference(lines)
+
+
+def _set_row_level_partition(fake):
+    """Rewrite the BOMs into the coarse partition of the old row-level split
+    (a KiBot row is common only if it is identical in every variant)."""
+    template = fake.by_name("DeviceTester Module")
+    pcb = fake.by_name("DeviceTester PCB")
+    parts = {"default": fake.by_name("DeviceTester Module (default)"),
+             "Slot": fake.by_name("DeviceTester Slot Module")}
+    common = [r for r in DT_BOMS["default"] if r in DT_BOMS["Slot"]]
+    fake.bom = [{"part": template.pk, "sub_part": pcb.pk, "reference": "",
+                 "quantity": 1, "inherited": True}]
+
+    def add(part, rows, inherited):
+        for ref, _val, qty, lcsc, mouser in rows:
+            if lcsc or mouser:
+                fake.bom.append({"part": part.pk, "sub_part": fake.component_parts[lcsc or mouser].pk,
+                                 "reference": ref, "quantity": qty, "inherited": inherited})
+
+    add(template, common, True)
+    for v, vpart in parts.items():
+        add(vpart, [r for r in DT_BOMS[v] if r not in common], False)
+    return template, parts
+
+
+def test_devicetester_split_per_reference(dt, monkeypatch):
+    fake = FakeInvenTree()
+    run_main(monkeypatch, fake, variant_argv(dt, "default,Slot", name="DeviceTester"))
+    template = fake.by_name("DeviceTester Module")
+    refs = sorted(r for (_n, r) in _lines(fake, template) if r)
+    assert refs == sorted(["C101 C301", "D101 D301", "J302", "J101", "J301",
+                           "R303", "R101", "R301 R302"])  # J303 has no SKU
+    assert sorted(r for (_n, r) in _lines(fake, fake.by_name("DeviceTester Module (default)"))) == \
+        sorted(["C201", "D201", "J202", "J203", "J201", "R203", "R201 R202"])
+    assert _lines(fake, fake.by_name("DeviceTester Slot Module")) == {}
+    _assert_inherited_plus_own(fake, "DeviceTester", DT_BOMS)
+
+
+def test_resync_moves_row_level_partition_to_per_reference(dt, monkeypatch):
+    """DeviceTester rev 2.0 was synced with the old row-level split. A
+    re-sync moves it to the per-reference split and is idempotent after."""
+    fake = FakeInvenTree()
+    argv = variant_argv(dt, "default,Slot", name="DeviceTester")
+    run_main(monkeypatch, fake, argv)  # creates the Parts
+    want = sorted((b["part"], b["sub_part"], b["reference"], b["quantity"],
+                   bool(b.get("inherited"))) for b in fake.bom)
+    template, parts = _set_row_level_partition(fake)
+    # As seen in InvenTree for rev 2.0: 4 / 7 / 5 lines
+    assert len(_lines(fake, template)) == 1 + 3  # PCB + J302, J101, R101
+    assert len(_lines(fake, parts["default"])) == 7
+    assert len(_lines(fake, parts["Slot"])) == 5
+    fake.bom_creates.clear()
+    fake.bom_deletes.clear()
+
+    run_main(monkeypatch, fake, argv)
+    got = sorted((b["part"], b["sub_part"], b["reference"], b["quantity"],
+                  bool(b.get("inherited"))) for b in fake.bom)
+    assert got == want
+    _assert_inherited_plus_own(fake, "DeviceTester", DT_BOMS)
+    # every grouped row of both variants left its old Part
+    assert sorted(ref for _p, _s, ref in fake.bom_deletes) == sorted(
+        ["C101 C201 C301", "D101 D201 D301", "J201 J301", "R203 R303", "R201 R202 R301 R302",
+         "C101 C301", "D101 D301", "J301", "R303", "R301 R302"])
+
+    counts = (len(fake.bom_creates), len(fake.bom_deletes), len(fake.bom_saves))
+    run_main(monkeypatch, fake, argv)
+    assert (len(fake.bom_creates), len(fake.bom_deletes), len(fake.bom_saves)) == counts
+
+
+def test_interrupted_resync_never_doubles_a_reference(dt, monkeypatch):
+    """The re-split deletes "C101 C201 C301" on the default variant and
+    creates "C101 C301" on the template: (sub_part, reference) differ, so
+    the per-reference view must be checked. Interrupted: parts may be
+    missing, never counted twice; a re-run heals."""
+    fake = FakeInvenTree()
+    argv = variant_argv(dt, "default,Slot", name="DeviceTester")
+    run_main(monkeypatch, fake, argv)
+    for fail_after in range(0, 12, 3):
+        _template, parts = _set_row_level_partition(fake)
+        fake.fail_creates_after = len(fake.bom_creates) + fail_after
+        with pytest.raises(SystemExit):
+            run_main(monkeypatch, fake, argv)
+        for v, vpart in parts.items():
+            units = _effective_units(fake, vpart)
+            assert all(n == 1 for n in units.values()), f"{v}: doubled {units}"
+        # Re-run from exactly this interrupted state
+        fake.fail_creates_after = None
+        run_main(monkeypatch, fake, argv)
+        _assert_inherited_plus_own(fake, "DeviceTester", DT_BOMS)
