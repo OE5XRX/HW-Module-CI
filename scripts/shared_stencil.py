@@ -110,9 +110,10 @@ def _read(path: Path) -> str:
         raise StencilError(f"Cannot read {path}: {exc}") from exc
 
 
-def _missing_message(variant: str, where: str, count: int) -> str:
+def _missing_message(variant: str, where: str, count: int,
+                     what: str = "paste opening(s)") -> str:
     return (
-        f"Variant '{variant}': {where} has {count} paste opening(s) that the "
+        f"Variant '{variant}': {where} has {count} {what} that the "
         "KiCad base design does not have. The shared stencil is the base "
         "design's paste layer, so every part fitted in any variant must be "
         "fitted in the base design (variants may only mark parts DNP). "
@@ -129,12 +130,16 @@ def _paste_targets(variant_dir: Path) -> tuple[list[Path], list[Path]]:
 
 
 def share_stencil(project: str, base_dir: Path, output_dir: Path,
-                  variants: list[str]) -> None:
+                  variants: list[str]) -> list[str]:
     """Replace every variant's stencil with the base design's stencil.
 
     Raises :class:`StencilError` (before any change) if a base file is
     missing, a variant lacks a paste gerber, or a variant has a paste
     opening the base does not have.
+
+    Returns warnings for base openings that no listed variant uses (a part
+    fitted in the base but DNP in every variant): the stencil would put
+    paste on pads that stay empty in every build.
     """
     base_dir, output_dir = Path(base_dir), Path(output_dir)
     base_svg_path = base_dir / f"{project}-{STENCIL_SVG}"
@@ -156,12 +161,21 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
 
     # Check everything first ...
     plan: list[tuple[Path, list[Path], list[Path]]] = []
+    # Union of what the variants draw, to report base openings no variant uses
+    svg_used: set[str] = set()
+    gerber_used: dict[str, set[tuple]] = {s: set() for s in base_gerbers}
     for v in variants:
         vdir = output_dir / v
         svg_path = vdir / f"{file_stem(project, v)}-{STENCIL_SVG}"
-        missing = svg_objects(_read(svg_path)) - base_svg_objs
+        variant_svg = svg_objects(_read(svg_path))
+        missing = variant_svg - base_svg_objs
         if missing:
-            raise StencilError(_missing_message(v, str(svg_path), len(missing)))
+            # The render also holds F.Silkscreen and Edge.Cuts, so a
+            # difference is not necessarily a paste opening.
+            raise StencilError(_missing_message(
+                v, str(svg_path), len(missing),
+                "drawing element(s) (paste, silkscreen or outline)"))
+        svg_used |= variant_svg
 
         all_zips, loose = _paste_targets(vdir)
         zips: list[Path] = []
@@ -174,7 +188,9 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
                     for name, s in members:
                         found.add(s)
                         text = z.read(name).decode("utf-8", errors="replace")
-                        extra = gerber_objects(text) - base_gerber_objs[s]
+                        objs = gerber_objects(text)
+                        gerber_used[s] |= objs
+                        extra = objs - base_gerber_objs[s]
                         if extra:
                             raise StencilError(_missing_message(
                                 v, f"{zip_path}:{name}", len(extra)))
@@ -187,7 +203,9 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
             if s is None:
                 raise StencilError(f"Variant '{v}': {path} has no base counterpart")
             found.add(s)
-            extra = gerber_objects(_read(path)) - base_gerber_objs[s]
+            objs = gerber_objects(_read(path))
+            gerber_used[s] |= objs
+            extra = objs - base_gerber_objs[s]
             if extra:
                 raise StencilError(_missing_message(v, str(path), len(extra)))
         absent = sorted(set(base_gerbers) - found)
@@ -197,6 +215,18 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
                 "(expected inside the JLCPCB package)")
         plan.append((svg_path, zips, loose))
 
+    warnings: list[str] = []
+    unused = [(f"{base_svg_path}", len(base_svg_objs - svg_used), "element(s)")]
+    unused += [(f"{project}{s}", len(base_gerber_objs[s] - gerber_used[s]),
+                "paste opening(s)") for s in sorted(base_gerbers)]
+    for where, count, what in unused:
+        if count:
+            warnings.append(
+                f"Shared stencil: {where} has {count} {what} that none of the "
+                f"variants {', '.join(variants)} uses (fitted in the KiCad base "
+                "design but DNP in every listed variant). Those pads get paste "
+                "without a part; check the variants list or the DNP settings.")
+
     # ... then replace.
     for svg_path, zips, loose in plan:
         shutil.copyfile(base_svg_path, svg_path)
@@ -204,6 +234,7 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
             path.write_bytes(base_gerbers[paste_suffix(path.name)])
         for zip_path in zips:
             _replace_in_zip(zip_path, base_gerbers, paste_suffix)
+    return warnings
 
 
 def _replace_in_zip(zip_path: Path, base_gerbers: dict[str, bytes], paste_suffix) -> None:
@@ -228,10 +259,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("variants", nargs="+", help="variant names")
     args = parser.parse_args(argv)
     try:
-        share_stencil(args.project, args.base_dir, args.output_dir, args.variants)
+        warnings = share_stencil(args.project, args.base_dir, args.output_dir,
+                                 args.variants)
     except StencilError as exc:
         print(f"::error::{escape_annotation(str(exc))}", file=sys.stderr)
         return 1
+    for warning in warnings:
+        print(f"::warning::{escape_annotation(warning)}")
     print(f"Shared stencil (base design) written to: {', '.join(args.variants)}")
     return 0
 

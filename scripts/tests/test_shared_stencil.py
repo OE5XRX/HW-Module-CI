@@ -153,6 +153,39 @@ def test_every_variant_gets_the_base_stencil(device_tester):
         assert (d / f"{stem}-bom.csv").read_text() == f"bom of {v}\n"
 
 
+def test_no_warning_when_a_variant_uses_every_base_opening(device_tester):
+    base, output, _, _ = device_tester
+    assert share_stencil(P, base, output, ["default", "Slot"]) == []
+
+
+def test_warns_about_base_openings_no_variant_uses(tmp_path):
+    """FM-like: no 'default' in the list; PAD_C/FLASH_B fitted only in the base."""
+    base = make_base(tmp_path, svg(PAD_A, PAD_C), gerber(FLASH_A, FLASH_B))
+    output = tmp_path / "output"
+    make_variant(output, "2m", svg(PAD_A), gerber(FLASH_A))
+    make_variant(output, "70cm", svg(PAD_A), gerber(FLASH_A))
+    warnings = share_stencil(P, base, output, ["2m", "70cm"])
+    assert len(warnings) == 2
+    assert "stencil_top.svg has 1 element(s)" in warnings[0]
+    assert f"{P}-F_Paste.gtp has 1 paste opening(s)" in warnings[1]
+    assert all("2m, 70cm" in w for w in warnings)
+    # Still a warning, not an error: the stencil is written
+    assert (output / "70cm" / f"{P}-70cm-stencil_top.svg").read_text() == \
+        (base / f"{P}-stencil_top.svg").read_text()
+
+
+def test_cli_prints_warning_annotation(tmp_path):
+    base = make_base(tmp_path, svg(PAD_A, PAD_C), gerber(FLASH_A))
+    output = tmp_path / "output"
+    make_variant(output, "2m", svg(PAD_A), gerber(FLASH_A))
+    res = subprocess.run(
+        [sys.executable, str(SCRIPT), "--project", P, "--base-dir", str(base),
+         "--output-dir", str(output), "2m"],
+        capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert any(l.startswith("::warning::Shared stencil:") for l in res.stdout.splitlines())
+
+
 def test_idempotent(device_tester):
     base, output, _, _ = device_tester
     share_stencil(P, base, output, ["default", "Slot"])
@@ -168,7 +201,7 @@ def test_variant_svg_pad_missing_from_base_fails(tmp_path):
     seventy = make_variant(output, "70cm", svg(PAD_A, PAD_C), gerber(FLASH_A))
     original = (seventy / f"{P}-70cm-stencil_top.svg").read_text()
 
-    with pytest.raises(StencilError, match=r"70cm.*stencil_top\.svg.*1 paste"):
+    with pytest.raises(StencilError, match=r"70cm.*stencil_top\.svg.*1 drawing element"):
         share_stencil(P, base, output, ["2m", "70cm"])
     # Checked before anything is replaced
     assert (seventy / f"{P}-70cm-stencil_top.svg").read_text() == original
