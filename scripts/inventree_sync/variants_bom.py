@@ -52,13 +52,14 @@ def _units(e: BomEntry) -> list[tuple[tuple, str | None]]:
     """``(key, reference)`` per part of row *e*.
 
     A row whose quantity is a multiple of its references gives one unit per
-    reference (``qty // n`` each).  A row without references, or whose
-    quantity cannot be divided evenly, cannot be split and is one unit
-    (reference ``None``) compared as a whole.
+    reference (``qty // n`` each).  A row without references, with a
+    reference range (``R1-R3``, KiBot's ``use_alt``), or whose quantity
+    cannot be divided evenly, cannot be split and is one unit (reference
+    ``None``) compared as a whole.
     """
     refs = split_references(e.reference)
     props = (e.kicad_value, e.kicad_footprint, tuple(e.lcsc), tuple(e.mouser))
-    if refs and e.qty % len(refs) == 0:
+    if refs and e.qty % len(refs) == 0 and not any("-" in r for r in refs):
         per_ref = e.qty // len(refs)
         return [(("ref", ref, *props, per_ref), ref) for ref in refs]
     return [(("row", *bom_key(e)), None)]

@@ -148,6 +148,15 @@ def test_indivisible_rows_compared_as_whole(ref, qty):
     assert c == [] and d["a"] == [row]
 
 
+def test_reference_range_row_is_not_split():
+    # KiBot's use_alt writes ranges ("R1-R3"); a range token is not one part.
+    boms = {"a": [E("R1-R3 R4", "1k", qty=4)], "b": [E("R1-R3 R9", "1k", qty=4)]}
+    c, d = split_variant_boms(boms)
+    assert c == []
+    assert d["a"] == boms["a"] and d["b"] == boms["b"]
+    _assert_reconstructs(boms, c, d)
+
+
 def test_duplicate_reference_is_multiset():
     # R1 twice in a (two rows), once in b: one R1 common, one left in a.
     boms = {"a": [E("R1", "1k"), E("R1 R2", "1k", qty=2)], "b": [E("R1 R2", "1k", qty=2)]}
