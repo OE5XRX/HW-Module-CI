@@ -96,10 +96,17 @@ def gerber_objects(text: str) -> set[tuple]:
     return objects
 
 
+def _read_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise StencilError(f"Cannot read {path}: {exc}") from exc
+
+
 def _read(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+        return _read_bytes(path).decode("utf-8")
+    except UnicodeDecodeError as exc:
         raise StencilError(f"Cannot read {path}: {exc}") from exc
 
 
@@ -134,14 +141,15 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
     base_svg = _read(base_svg_path)
     base_svg_objs = svg_objects(base_svg)
 
-    # Paste layer suffix ("-F_Paste.gtp") -> base gerber text
-    base_gerbers: dict[str, str] = {}
+    # Paste layer suffix ("-F_Paste.gtp") -> base gerber bytes (copied as is)
+    base_gerbers: dict[str, bytes] = {}
     for path in sorted(base_dir.rglob(f"{project}-*")):
         if path.is_file() and _PASTE_GERBER_RE.search(path.name):
-            base_gerbers[path.name[len(project):]] = _read(path)
+            base_gerbers[path.name[len(project):]] = _read_bytes(path)
     if not base_gerbers:
         raise StencilError(f"No paste gerbers ({project}-*_Paste.g?p) in {base_dir}")
-    base_gerber_objs = {s: gerber_objects(t) for s, t in base_gerbers.items()}
+    base_gerber_objs = {s: gerber_objects(b.decode("utf-8", errors="replace"))
+                        for s, b in base_gerbers.items()}
 
     def paste_suffix(name: str) -> str | None:
         return next((s for s in base_gerbers if name.endswith(s)), None)
@@ -155,20 +163,25 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
         if missing:
             raise StencilError(_missing_message(v, str(svg_path), len(missing)))
 
-        zips, loose = _paste_targets(vdir)
+        all_zips, loose = _paste_targets(vdir)
+        zips: list[Path] = []
         found: set[str] = set()
-        for zip_path in zips:
-            with zipfile.ZipFile(zip_path) as z:
-                for name in z.namelist():
-                    s = paste_suffix(name)
-                    if s is None:
-                        continue
-                    found.add(s)
-                    text = z.read(name).decode("utf-8", errors="replace")
-                    extra = gerber_objects(text) - base_gerber_objs[s]
-                    if extra:
-                        raise StencilError(_missing_message(
-                            v, f"{zip_path}:{name}", len(extra)))
+        for zip_path in all_zips:
+            try:
+                with zipfile.ZipFile(zip_path) as z:
+                    members = [(n, paste_suffix(n)) for n in z.namelist()]
+                    members = [(n, s) for n, s in members if s is not None]
+                    for name, s in members:
+                        found.add(s)
+                        text = z.read(name).decode("utf-8", errors="replace")
+                        extra = gerber_objects(text) - base_gerber_objs[s]
+                        if extra:
+                            raise StencilError(_missing_message(
+                                v, f"{zip_path}:{name}", len(extra)))
+            except (OSError, zipfile.BadZipFile) as exc:
+                raise StencilError(f"Cannot read {zip_path}: {exc}") from exc
+            if members:
+                zips.append(zip_path)
         for path in loose:
             s = paste_suffix(path.name)
             if s is None:
@@ -188,19 +201,19 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
     for svg_path, zips, loose in plan:
         shutil.copyfile(base_svg_path, svg_path)
         for path in loose:
-            path.write_text(base_gerbers[paste_suffix(path.name)], encoding="utf-8")
+            path.write_bytes(base_gerbers[paste_suffix(path.name)])
         for zip_path in zips:
             _replace_in_zip(zip_path, base_gerbers, paste_suffix)
 
 
-def _replace_in_zip(zip_path: Path, base_gerbers: dict[str, str], paste_suffix) -> None:
+def _replace_in_zip(zip_path: Path, base_gerbers: dict[str, bytes], paste_suffix) -> None:
     """Rewrite *zip_path* with its paste members replaced, order kept."""
     tmp = zip_path.with_name(zip_path.name + ".tmp")
     with zipfile.ZipFile(zip_path) as src, \
             zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
         for info in src.infolist():
             s = paste_suffix(info.filename)
-            data = base_gerbers[s].encode("utf-8") if s else src.read(info)
+            data = base_gerbers[s] if s else src.read(info)
             dst.writestr(info, data)
     tmp.replace(zip_path)
 

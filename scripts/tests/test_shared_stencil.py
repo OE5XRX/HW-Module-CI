@@ -182,6 +182,62 @@ def test_variant_gerber_pad_missing_from_base_fails(tmp_path):
         share_stencil(P, base, output, ["2m"])
 
 
+def test_variant_b_paste_pad_missing_from_base_fails(tmp_path):
+    base = make_base(tmp_path, svg(PAD_A), gerber(FLASH_A), b_paste=gerber(FLASH_A))
+    output = tmp_path / "output"
+    make_variant(output, "2m", svg(PAD_A), gerber(FLASH_A), b_paste=gerber(FLASH_B))
+    with pytest.raises(StencilError, match=r"2m.*B_Paste\.gbp"):
+        share_stencil(P, base, output, ["2m"])
+
+
+def test_loose_paste_gerber_checked_and_replaced(device_tester):
+    base, output, _, base_gtp = device_tester
+    loose = output / "Slot" / "JLCPCB" / f"{P}-Slot-F_Paste.gtp"
+    loose.write_text(gerber(FLASH_A))
+    share_stencil(P, base, output, ["default", "Slot"])
+    assert loose.read_text() == base_gtp
+
+
+def test_loose_paste_gerber_with_extra_pad_fails(device_tester):
+    base, output, _, _ = device_tester
+    (base / "JLCPCB" / f"{P}-F_Paste.gtp").write_text(gerber(FLASH_A))
+    loose = output / "Slot" / "JLCPCB" / f"{P}-Slot-F_Paste.gtp"
+    loose.write_text(gerber(FLASH_A, FLASH_B))
+    with pytest.raises(StencilError, match=r"Slot-F_Paste\.gtp"):
+        share_stencil(P, base, output, ["Slot"])
+
+
+def test_zip_without_paste_is_left_untouched(device_tester):
+    base, output, _, _ = device_tester
+    other = output / "Slot" / "extra.zip"
+    with zipfile.ZipFile(other, "w") as z:
+        z.writestr("readme.txt", "hi\n")
+    before = other.read_bytes()
+    share_stencil(P, base, output, ["default", "Slot"])
+    assert other.read_bytes() == before
+
+
+def test_corrupt_zip_is_a_stencil_error(device_tester):
+    base, output, _, _ = device_tester
+    (output / "Slot" / "JLCPCB" / f"{P}-Slot-_JLCPCB_compress.zip").write_bytes(b"not a zip")
+    default_svg = output / "default" / f"{P}-stencil_top.svg"
+    before = default_svg.read_text()
+    with pytest.raises(StencilError, match="Cannot read"):
+        share_stencil(P, base, output, ["default", "Slot"])
+    # default was checked first but not written either
+    assert default_svg.read_text() == before
+
+
+def test_base_gerber_bytes_copied_verbatim(tmp_path):
+    crlf = gerber(FLASH_A).replace("\n", "\r\n")
+    base = make_base(tmp_path, svg(PAD_A), crlf)
+    output = tmp_path / "output"
+    d = make_variant(output, "2m", svg(PAD_A), gerber(FLASH_A))
+    share_stencil(P, base, output, ["2m"])
+    with zipfile.ZipFile(d / "JLCPCB" / f"{P}-2m-_JLCPCB_compress.zip") as z:
+        assert z.read(f"{P}-F_Paste.gtp") == crlf.encode()
+
+
 def test_missing_base_file_fails(tmp_path):
     base = make_base(tmp_path, svg(PAD_A), gerber(FLASH_A))
     (base / f"{P}-stencil_top.svg").unlink()
