@@ -127,7 +127,10 @@ jobs:
             v[0-9]*
 
       - name: Generate parts on InvenTree server
-        if: always()
+        # Variant mode only after a successful export: a failed shared-stencil
+        # check leaves variant-specific stencil files that must not be synced.
+        # Without variants this runs always(), as before.
+        if: always() && (steps.export.outputs.variants == '' || steps.export.outcome == 'success')
         continue-on-error: true
         shell: bash
         env:
