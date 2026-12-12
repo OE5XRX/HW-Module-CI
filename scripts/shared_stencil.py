@@ -62,8 +62,9 @@ def gerber_objects(text: str) -> set[tuple]:
     Aperture numbers are replaced by their definitions: KiCad only defines
     the apertures a file uses, so the same pad gets another D-code once
     another pad is missing. A macro aperture (``%AM``, e.g. KiCad's
-    per-file ``FreePoly0``) carries its macro body, so equal names with
-    different shapes differ. Comments (with the creation date) are skipped.
+    per-file ``FreePoly0``) is keyed by its macro body instead of its name,
+    so equal names with different shapes differ and a renumbered macro
+    with the same shape matches. Comments (with the creation date) are skipped.
     Regions (``G36``…``G37``) are one object each.
     """
     macros: dict[str, str] = {}
@@ -89,9 +90,11 @@ def gerber_objects(text: str) -> set[tuple]:
             continue
         if m := _APERTURE_DEF_RE.match(line):
             definition = m.group(2)
-            name = definition.split(",", 1)[0]
+            name, _, params = definition.partition(",")
             if name in macros:
-                definition += "|" + macros[name]
+                # Key by macro body, not name: KiCad numbers FreePoly<n>
+                # per file, so the same shape can get another name.
+                definition = f"AM[{macros[name]}],{params}"
             apertures[m.group(1)] = definition
         elif line.startswith("%LP"):
             polarity = line[3:4]

@@ -104,12 +104,18 @@ def test_gerber_macro_body_is_part_of_the_aperture():
     assert len(gerber_objects(_macro_gerber(big))) == 1
 
 
+def test_renumbered_macro_with_same_shape_matches():
+    shape = "0,0,1,0,1,1,0,1,0,0"
+    renamed = _macro_gerber(shape).replace("FreePoly0", "FreePoly1")
+    assert gerber_objects(renamed) == gerber_objects(_macro_gerber(shape))
+
+
 def test_single_line_macro_does_not_swallow_following_lines():
     text = (GERBER_HEAD.format(date="x") + "%AMDot*1,1,0.5,0,0*%\n"
             "%ADD10Dot*%\nD10*\nX1Y-1D03*\n%ADD11C,0.1*%\nD11*\nX2Y-2D03*\nM02*\n")
     objs = gerber_objects(text)
     assert len(objs) == 2
-    assert any("Dot" in o[2] and "1,1,0.5" in o[2] for o in objs)
+    assert any("1,1,0.5" in o[2] for o in objs)
 
 
 # ---------------------------------------------------------------------------
