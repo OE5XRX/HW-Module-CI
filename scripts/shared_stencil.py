@@ -102,12 +102,16 @@ def gerber_objects(text: str) -> set[tuple]:
         elif line.startswith("%LP"):
             polarity = line[3:4]
         elif line == "G36*":
-            region = []
+            # The mode in effect at G36 shapes the first segments.
+            region = [interpolation]
         elif line == "G37*":
             objects.add(("region", polarity, tuple(region or ())))
             region = None
         elif region is not None:
             region.append(line)
+            if m := (_INTERPOLATION_RE.match(line) or _OPERATION_RE.match(line)):
+                interpolation = (m.group(1) if m.re is _OPERATION_RE
+                                 else line[:3]) or interpolation
         elif m := _APERTURE_SELECT_RE.match(line):
             current = apertures.get(m.group(1), "D" + m.group(1))
         elif _INTERPOLATION_RE.match(line):

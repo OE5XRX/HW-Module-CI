@@ -125,6 +125,17 @@ def test_arc_direction_is_part_of_a_draw():
     assert len(cw) == len(line) == 1 and cw != line
 
 
+def test_region_keeps_interpolation_mode_in_effect_at_g36():
+    body = "G36*\nX0Y0D02*\nX2000Y0I1000J0D01*\nX0Y0D01*\nG37*\n"
+    cw = gerber_objects(_arc_gerber("G02*\n" + body))
+    ccw = gerber_objects(_arc_gerber("G03*\n" + body))
+    assert cw != ccw
+    # A mode set inside a region carries on after G37
+    after = gerber_objects(_arc_gerber(
+        "G36*\nG03*\nX0Y0D02*\nX1Y1D01*\nG37*\nX2000Y0I1000J0D01*\n"))
+    assert any(o[0] == "draw" and o[3] == "G03" for o in after)
+
+
 def test_single_line_macro_does_not_swallow_following_lines():
     text = (GERBER_HEAD.format(date="x") + "%AMDot*1,1,0.5,0,0*%\n"
             "%ADD10Dot*%\nD10*\nX1Y-1D03*\n%ADD11C,0.1*%\nD11*\nX2Y-2D03*\nM02*\n")
