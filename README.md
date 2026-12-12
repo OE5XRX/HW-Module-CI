@@ -101,6 +101,12 @@ jobs:
 - Names must exist in the `.kicad_pro` (except `default`), use only `A-Z a-z 0-9 . _ + -`, and must not start with `v<digit>` (major-archive folders). Anything else fails the run before KiBot starts.
 - InvenTree: one shared `<P> PCB`, a template `<P> Module` with the BOM lines common to all variants (inherited) and one `<P> <variant> Module` (`<P> Module (default)`) per variant with its own lines.
   On every sync the BOMs of these Parts are **reconciled** to the KiCad BOM: lines added by hand in InvenTree are deleted (logged as warnings). If Part matching fails, the BOMs are left untouched for that run. Removing a variant from the list at the same release revision aborts the sync until the orphaned variant Part is deleted in InvenTree.
+- **One stencil for all variants.** KiBot drops the paste of a variant's DNP parts, so every variant would get its own stencil. Instead the export plots the KiCad base design once more (no variant) and copies its paste layer into every variant folder: `<stem>-stencil_top.svg`/`.png` and the paste gerbers (`F_Paste`/`B_Paste`) in the JLCPCB package are identical in all variants, so every JLCPCB order uses the same stencil. The export fails if a variant has a paste opening the base design lacks: fit every part in the base design and set DNP in the variants that leave it out. Base paste openings that no listed variant uses (fitted in the base, DNP in every variant) only give a `::warning::`. InvenTree gets exactly one `<P> SMT Stencil` per revision, related to the shared `<P> PCB`.
+
+#### Obsolete per-variant stencils
+
+Syncs before the shared stencil created one stencil Part per variant when the paste layers differed (`<P> SMT Stencil (default)`, `<P> <variant> SMT Stencil`, e.g. DeviceTester rev 2.0). A re-sync of such a revision creates the shared `<P> SMT Stencil` and logs a `WARNING` listing the old Parts with their pk; it never deletes them. Clean up by hand in InvenTree: move stock and open orders to the shared stencil, then delete the old Parts. The warning repeats on every sync of that revision until they are gone.
+
 - Background and KiBot workaround: `docs/superpowers/specs/2026-12-10-design-variants-design.md`, `docs/superpowers/specs/2026-12-10-variants-spike.md`.
 
 ### `.github/workflows/auto-release.yaml`
@@ -155,6 +161,7 @@ scripts/
   compute_next_version.py          # Decide next semver tag for Auto-Release
   kibot_variant_run.py             # KiBot launcher with the KiCad-variant workaround
   make_stencil_image.py            # Post-process KiBot SVG → stencil PNG
+  shared_stencil.py                # One stencil for all design variants (base paste layer)
   variants.py                      # Parse + validate the `variants` input
   inventree_sync/                  # Package: KiCad→InvenTree part syncing
   requirements.txt                 # Runtime deps installed in release runs

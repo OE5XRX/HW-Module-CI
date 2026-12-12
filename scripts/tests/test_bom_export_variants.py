@@ -26,7 +26,6 @@ from bom_export import (  # noqa: E402
     create_variant_part,
     main,
     populate_bom,
-    stencils_identical,
     variant_part_name,
 )
 from inventree_sync.variants_bom import bom_key, split_references  # noqa: E402
@@ -258,32 +257,6 @@ def test_default_variant_name():
     assert variant_part_name("FMTransceiver", "2m") == "FMTransceiver 2m Module"
 
 
-def test_stencils_identical_ignores_timestamps(tmp_path):
-    a = tmp_path / "a.svg"
-    b = tmp_path / "b.svg"
-    a.write_text(SVG_TEMPLATE.format(date="2026-12-10T10:00:00", body=PASTE))
-    b.write_text(SVG_TEMPLATE.format(date="2026-12-11T23:59:59", body=PASTE))
-    assert stencils_identical([a, b])
-    # svg:title variant (namespaced element) is normalised too
-    b.write_text(b.read_text().replace("<title>", "<svg:title>").replace("</title>", "</svg:title>"))
-    a.write_text(a.read_text().replace("<title>", "<svg:title>").replace("</title>", "</svg:title>"))
-    assert stencils_identical([a, b])
-
-
-def test_stencils_identical_detects_paste_difference(tmp_path):
-    a = tmp_path / "a.svg"
-    b = tmp_path / "b.svg"
-    a.write_text(SVG_TEMPLATE.format(date="2026-12-10T10:00:00", body=PASTE))
-    b.write_text(SVG_TEMPLATE.format(date="2026-12-10T10:00:00", body=PASTE + PASTE))
-    assert not stencils_identical([a, b])
-
-
-def test_stencils_identical_missing_file_is_not_identical(tmp_path):
-    a = tmp_path / "a.svg"
-    a.write_text(SVG_TEMPLATE.format(date="2026-12-10T10:00:00", body=PASTE))
-    assert not stencils_identical([a, tmp_path / "missing.svg"])
-
-
 def test_populate_bom_without_pcb_and_inherited():
     api = MagicMock()
     fake = FakeInvenTree()
@@ -482,7 +455,7 @@ def test_existing_non_template_module_fails(fm, monkeypatch, capsys):
     assert fake.ensure_calls == []  # aborted before any component Part sync
 
 
-def test_stencil_shared_when_paste_identical(fm, monkeypatch):
+def test_one_shared_stencil(fm, monkeypatch):
     fake = FakeInvenTree()
     run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
     stencils = [c["name"] for c in fake.part_creates if "Stencil" in c["name"]]
@@ -493,7 +466,9 @@ def test_stencil_shared_when_paste_identical(fm, monkeypatch):
     assert fake.related == [("FMTransceiver PCB", "FMTransceiver SMT Stencil")]
 
 
-def test_stencil_per_variant_when_paste_differs(tmp_path, monkeypatch):
+def test_one_stencil_even_if_variant_svgs_differ(tmp_path, monkeypatch):
+    """The export makes every variant's stencil the base design's; the sync
+    no longer compares paste layers and never creates per-variant stencils."""
     monkeypatch.chdir(tmp_path)
     boms = {
         "default": [("C1", "100n", 1, "C1525", ""), ("J201", "USB-C", 1, "C165948", "")],
@@ -504,18 +479,91 @@ def test_stencil_per_variant_when_paste_differs(tmp_path, monkeypatch):
     fake = FakeInvenTree()
     run_main(monkeypatch, fake, variant_argv(out, "default,Slot", name="DeviceTester"))
 
-    stencils = sorted(c["name"] for c in fake.part_creates if "Stencil" in c["name"])
-    assert stencils == ["DeviceTester SMT Stencil (default)", "DeviceTester Slot SMT Stencil"]
-    assert fake.by_name("DeviceTester Module (default)").variant_of == \
-        fake.by_name("DeviceTester Module").pk
-    # Each variant's stencil gets its own folder's files
-    by_asm = {a[2].name: a[3].name for a in fake.attach_calls}
+    stencils = [c["name"] for c in fake.part_creates if "Stencil" in c["name"]]
+    assert stencils == ["DeviceTester SMT Stencil"]
+    assert fake.related == [("DeviceTester PCB", "DeviceTester SMT Stencil")]
+    # Stencil files attached once, from the first folder
+    by_asm = {a[2].name: (a[3].name if a[3] is not None else None)
+              for a in fake.attach_calls}
     assert by_asm == {
-        "DeviceTester Module (default)": "DeviceTester SMT Stencil (default)",
-        "DeviceTester Slot Module": "DeviceTester Slot SMT Stencil",
+        "DeviceTester Module (default)": "DeviceTester SMT Stencil",
+        "DeviceTester Slot Module": None,
     }
     # Slot has an empty diff → no own BomItems
     assert fake.items_for(fake.by_name("DeviceTester Slot Module")) == []
+
+
+def _device_tester(tmp_path, monkeypatch) -> Path:
+    monkeypatch.chdir(tmp_path)
+    boms = {
+        "default": [("C1", "100n", 1, "C1525", ""), ("J201", "USB-C", 1, "C165948", "")],
+        "Slot": [("C1", "100n", 1, "C1525", "")],
+    }
+    return make_output(tmp_path, "DeviceTester", boms)
+
+
+def test_legacy_per_variant_stencils_warned_not_deleted(tmp_path, monkeypatch, caplog):
+    out = _device_tester(tmp_path, monkeypatch)
+    fake = FakeInvenTree()
+    old_default = fake.add_part(name="DeviceTester SMT Stencil (default)", revision="1.0")
+    old_slot = fake.add_part(name="DeviceTester Slot SMT Stencil", revision="1.0")
+    other_rev = fake.add_part(name="DeviceTester Slot SMT Stencil", revision="0.9")
+
+    with caplog.at_level("WARNING", logger="bom_export"):
+        run_main(monkeypatch, fake, variant_argv(out, "default,Slot", name="DeviceTester"))
+
+    stencils = [c["name"] for c in fake.part_creates if "Stencil" in c["name"]]
+    assert stencils == ["DeviceTester SMT Stencil"]
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"
+                and "Stencil" in r.getMessage()]
+    assert len(warnings) == 1
+    msg = warnings[0]
+    assert f"DeviceTester SMT Stencil (default) rev 1.0 (pk={old_default.pk})" in msg
+    assert f"DeviceTester Slot SMT Stencil rev 1.0 (pk={old_slot.pk})" in msg
+    assert f"pk={other_rev.pk}" not in msg
+    for p in (old_default, old_slot, other_rev):
+        p.delete.assert_not_called()
+        p.save.assert_not_called()
+    # Not linked to the PCB, no attachments
+    assert fake.related == [("DeviceTester PCB", "DeviceTester SMT Stencil")]
+    assert all(a[3] is None or a[3].name == "DeviceTester SMT Stencil"
+               for a in fake.attach_calls)
+
+
+def test_shared_stencil_rerun_idempotent_with_legacy(tmp_path, monkeypatch, caplog):
+    out = _device_tester(tmp_path, monkeypatch)
+    fake = FakeInvenTree()
+    fake.add_part(name="DeviceTester Slot SMT Stencil", revision="1.0")
+    run_main(monkeypatch, fake, variant_argv(out, "default,Slot", name="DeviceTester"))
+    creates = len(fake.part_creates)
+    with caplog.at_level("WARNING", logger="bom_export"):
+        run_main(monkeypatch, fake, variant_argv(out, "default,Slot", name="DeviceTester"))
+    assert len(fake.part_creates) == creates
+    assert [p.name for p in fake.parts].count("DeviceTester SMT Stencil") == 1
+    # Still reported on every run until cleaned up by hand
+    assert any("DeviceTester Slot SMT Stencil" in r.getMessage()
+               for r in caplog.records if r.levelname == "WARNING")
+
+
+def test_no_legacy_warning_without_legacy_stencils(fm, monkeypatch, caplog):
+    fake = FakeInvenTree()
+    with caplog.at_level("WARNING", logger="bom_export"):
+        run_main(monkeypatch, fake, variant_argv(fm, "2m,70cm"))
+    assert not any("Stencil" in r.getMessage()
+                   for r in caplog.records if r.levelname == "WARNING")
+
+
+def test_dry_run_reports_legacy_stencils(tmp_path, monkeypatch, capsys):
+    out = _device_tester(tmp_path, monkeypatch)
+    fake = FakeInvenTree()
+    old = fake.add_part(name="DeviceTester Slot SMT Stencil", revision="1.0")
+    run_main(monkeypatch, fake, variant_argv(out, "default,Slot", name="DeviceTester",
+                                             extra=("--dry-run",)))
+    report = capsys.readouterr().out
+    assert "DeviceTester SMT Stencil rev 1.0" in report
+    line = next(l for l in report.splitlines() if "DeviceTester Slot SMT Stencil" in l)
+    assert "SKIP" in line and f"pk={old.pk}" in line
+    assert fake.part_creates == []
 
 
 def test_unknown_variant_rejected_against_project_file(fm, monkeypatch, capsys):
@@ -677,15 +725,6 @@ def test_min_stock_max_wins_across_regrouped_variants():
     }
     _update_min_stock(_max_need_entries(boms), 10)
     assert saved == [("default", 40)]
-
-
-def test_stencils_identical_non_utf8_counts_as_different(tmp_path):
-    from bom_export import stencils_identical
-
-    a, b = tmp_path / "a.svg", tmp_path / "b.svg"
-    a.write_text("<svg/>")
-    b.write_bytes(b"\xff\xfe<svg/>")
-    assert stencils_identical([a, b]) is False
 
 
 def test_invalid_variants_annotation_escaped(fm, monkeypatch, capsys):
