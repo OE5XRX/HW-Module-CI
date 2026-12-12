@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import copy
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -27,10 +29,26 @@ def E(ref, value, qty=1, lcsc=(), mouser=()):
     )
 
 
+def _parts(entries):
+    """Independent oracle: multiset of (reference, value, footprint, SKUs,
+    qty per reference); rows that cannot be split count as a whole."""
+    out = Counter()
+    for e in entries:
+        refs = re.findall(r"[^\s,]+", e.reference)
+        props = (e.kicad_value, e.kicad_footprint, tuple(e.lcsc), tuple(e.mouser))
+        if refs and e.qty % len(refs) == 0 and all("-" not in r for r in refs):
+            for r in refs:
+                out[(r, *props, e.qty // len(refs))] += 1
+        else:
+            out[(e.reference, *props, e.qty)] += 1
+    return out
+
+
 def _assert_reconstructs(boms, c, d):
     """Inherited + own == each variant's BOM, per reference (not per row)."""
     assert set(d) == set(boms)
     for v, entries in boms.items():
+        assert _parts(c + d[v]) == _parts(entries)
         assert bom_units(c + d[v]) == bom_units(entries)
 
 

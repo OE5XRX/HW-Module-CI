@@ -412,7 +412,7 @@ def _per_reference(lines) -> Counter:
     units = Counter()
     for sub, ref, qty in lines:
         refs = split_references(ref)
-        if refs and qty % len(refs) == 0:
+        if refs and qty % len(refs) == 0 and not any("-" in r for r in refs):
             for r in refs:
                 units[(sub, r, qty // len(refs))] += 1
         else:  # like variants_bom._units: compared as a whole line
