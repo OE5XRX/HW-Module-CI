@@ -133,7 +133,7 @@ def test_region_keeps_interpolation_mode_in_effect_at_g36():
     # A mode set inside a region carries on after G37
     after = gerber_objects(_arc_gerber(
         "G36*\nG03*\nX0Y0D02*\nX1Y1D01*\nG37*\nX2000Y0I1000J0D01*\n"))
-    assert any(o[0] == "draw" and o[3] == "G03" for o in after)
+    assert any(o[0] == "arc" and o[3] == "G03" for o in after)
 
 
 def test_single_line_macro_does_not_swallow_following_lines():
@@ -141,7 +141,126 @@ def test_single_line_macro_does_not_swallow_following_lines():
             "%ADD10Dot*%\nD10*\nX1Y-1D03*\n%ADD11C,0.1*%\nD11*\nX2Y-2D03*\nM02*\n")
     objs = gerber_objects(text)
     assert len(objs) == 2
-    assert any("1,1,0.5" in o[2] for o in objs)
+    assert any("1,1,0.5" in o[2][1] for o in objs)
+
+
+# ---------------------------------------------------------------------------
+# Modal gerber state: X/Y, format and unit are resolved before comparing
+# ---------------------------------------------------------------------------
+
+def _g(body: str, fs: str = "%FSLAX46Y46*%", mo: str = "%MOMM*%") -> str:
+    return (f"{fs}\n{mo}\n%LPD*%\nG01*\n%ADD10C,0.500000*%\n"
+            f"%ADD11R,1.000000X0.500000*%\nD10*\n{body}M02*\n")
+
+
+def test_copilot_modal_coordinate_example():
+    """X0Y0D02 + X1000000D03 flashes at (1 mm, 0); after X0Y2000000D02 the
+    same text flashes at (1 mm, 2 mm). They must not compare equal."""
+    at_origin = gerber_objects(_g("X0Y0D02*\nX1000000D03*\n"))
+    two_mm_up = gerber_objects(_g("X0Y2000000D02*\nX1000000D03*\n"))
+    assert at_origin != two_mm_up
+    assert at_origin == gerber_objects(_g("X1000000Y0D03*\n"))
+    assert two_mm_up == gerber_objects(_g("X1000000Y2000000D03*\n"))
+
+
+# Semantically equal rewrites: must compare EQUAL to the reference.
+_REFERENCE = ("X1000000Y2000000D03*\n"
+              "X0Y0D02*\nX3000000Y0D01*\n"
+              "G75*\nG02*\nX5000000Y0I1000000J0D01*\nG01*\n"
+              "G36*\nX0Y-1000000D02*\nX1000000Y-1000000D01*\n"
+              "X1000000Y-2000000D01*\nX0Y-1000000D01*\nG37*\n")
+_EQUIVALENT = {
+    "modal X/Y on flash and draws": (
+        "X1000000Y2000000D03*\n"
+        "X0Y0D02*\nX3000000D01*\n"
+        "G75*\nG02*\nX5000000I1000000J0D01*\nG01*\n"
+        "G36*\nX0Y-1000000D02*\nX1000000D01*\n"
+        "Y-2000000D01*\nX0Y-1000000D01*\nG37*\n"),
+    "inline interpolation prefix": _REFERENCE.replace(
+        "G02*\nX5000000Y0I1000000J0D01*\nG01*\n",
+        "G02X5000000Y0I1000000J0D01*\nG01*\n"),
+    "explicit J0 omitted": _REFERENCE.replace("I1000000J0D01", "I1000000D01"),
+    "different object order": (
+        "G36*\nX0Y-1000000D02*\nX1000000Y-1000000D01*\n"
+        "X1000000Y-2000000D01*\nX0Y-1000000D01*\nG37*\n"
+        "X0Y0D02*\nX3000000Y0D01*\n"
+        "G75*\nG02*\nX5000000Y0I1000000J0D01*\nG01*\n"
+        "X1000000Y2000000D03*\n"),
+}
+
+# Mutations: each changes the drawn geometry and must compare DIFFERENT.
+_MUTATIONS = {
+    "flash moved in Y": _REFERENCE.replace("X1000000Y2000000D03", "X1000000Y2100000D03"),
+    "flash moved via modal Y": _REFERENCE.replace(
+        "X1000000Y2000000D03*\n", "X0Y100000D02*\nX1000000D03*\n"),
+    "line start moved": _REFERENCE.replace("X0Y0D02*\nX3000000Y0D01", "X0Y500000D02*\nX3000000Y0D01"),
+    "line end moved": _REFERENCE.replace("X3000000Y0D01", "X3000000Y100000D01"),
+    "arc direction flipped": _REFERENCE.replace("G02*\nX5000000", "G03*\nX5000000"),
+    "arc centre offset changed": _REFERENCE.replace("I1000000J0", "I1000000J100000"),
+    "arc single quadrant": _REFERENCE.replace("G75*", "G74*"),
+    "region vertex moved": _REFERENCE.replace("X1000000Y-2000000D01", "X1100000Y-2000000D01"),
+    "region vertex moved via modal X": _REFERENCE.replace(
+        "X1000000Y-2000000D01", "Y-2000000D01*\nX1100000D01"),
+    "flash aperture changed": _REFERENCE.replace(
+        "X1000000Y2000000D03*\n", "D11*\nX1000000Y2000000D03*\nD10*\n"),
+    "polarity clear": _REFERENCE.replace(
+        "X1000000Y2000000D03*\n", "%LPC*%\nX1000000Y2000000D03*\n%LPD*%\n"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_EQUIVALENT))
+def test_equivalent_rewrite_compares_equal(name):
+    assert gerber_objects(_g(_EQUIVALENT[name])) == gerber_objects(_g(_REFERENCE))
+
+
+@pytest.mark.parametrize("name", sorted(_MUTATIONS))
+def test_geometry_mutation_is_detected(name):
+    mutated = _MUTATIONS[name]
+    assert mutated != _REFERENCE, "mutation did not apply"
+    assert gerber_objects(_g(mutated)) != gerber_objects(_g(_REFERENCE))
+
+
+def test_unit_and_format_are_normalised():
+    mm6 = gerber_objects(_g("X25400000Y0D03*\n"))
+    mm5 = gerber_objects(_g("X2540000Y0D03*\n", fs="%FSLAX45Y45*%"))
+    inch = gerber_objects(_g("X1000000Y0D03*\n", fs="%FSLAX46Y46*%", mo="%MOIN*%"))
+    assert mm6 == mm5
+    # Same coordinate, but the aperture is in inch in one file: different
+    assert {o[3:] for o in mm6} == {o[3:] for o in inch}
+
+
+@pytest.mark.parametrize("body, fs, mo, match", [
+    ("X1Y1D03*\n", "%FSLIX46Y46*%", "%MOMM*%", "incremental"),
+    ("X1Y1D03*\n", "%FSTAX46Y46*%", "%MOMM*%", "trailing"),
+    ("X1Y1D03*\n", "", "%MOMM*%", "before %FS"),
+    ("X1Y1D03*\n", "%FSLAX46Y46*%", "", "before %MO"),
+    ("X1Y1*\n", "%FSLAX46Y46*%", "%MOMM*%", "unsupported"),
+    ("%SRX2Y2I1J1*%\nX1Y1D03*\n%SR*%\n", "%FSLAX46Y46*%", "%MOMM*%", "unsupported"),
+    ("G91*\nX1Y1D03*\n", "%FSLAX46Y46*%", "%MOMM*%", "unsupported"),
+    ("D01*\n", "%FSLAX46Y46*%", "%MOMM*%", "no current point"),
+    ("X1Y1D01*\n", "%FSLAX46Y46*%", "%MOMM*%", "current point"),
+    ("G36*\nX1Y1D02*\nX2Y2D03*\nG37*\n", "%FSLAX46Y46*%", "%MOMM*%", "inside a region"),
+    ("D99*\nX1Y1D03*\n", "%FSLAX46Y46*%", "%MOMM*%", "undefined aperture"),
+])
+def test_unsafe_gerber_is_rejected(body, fs, mo, match):
+    text = (f"{fs}\n{mo}\n%LPD*%\nG01*\n%ADD10C,0.5*%\nD10*\n{body}M02*\n"
+            .replace("\n\n", "\n"))
+    with pytest.raises(StencilError, match=match):
+        gerber_objects(text, source="x.gtp")
+
+
+def test_unsafe_variant_gerber_fails_before_any_write(device_tester):
+    base, output, _, _ = device_tester
+    zip_path = output / "Slot" / "JLCPCB" / f"{P}-Slot-_JLCPCB_compress.zip"
+    zip_path.unlink()
+    with zipfile.ZipFile(zip_path, "w") as z:
+        z.writestr(f"{P}-F_Paste.gtp", gerber(FLASH_A).replace("%FSLAX46Y46*%", "%FSLIX46Y46*%"))
+        z.writestr(f"{P}-B_Paste.gbp", gerber())
+    default_svg = output / "default" / f"{P}-stencil_top.svg"
+    before = default_svg.read_text()
+    with pytest.raises(StencilError, match=r"Slot.*F_Paste\.gtp.*incremental"):
+        share_stencil(P, base, output, ["default", "Slot"])
+    assert default_svg.read_text() == before
 
 
 # ---------------------------------------------------------------------------

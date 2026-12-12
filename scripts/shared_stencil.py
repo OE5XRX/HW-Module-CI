@@ -30,6 +30,7 @@ import re
 import shutil
 import sys
 import zipfile
+from fractions import Fraction
 from pathlib import Path
 
 from variants import escape_annotation, file_stem
@@ -43,10 +44,18 @@ _PASTE_GERBER_RE = re.compile(r"-[FB]_Paste\.g[tb]p$")
 _SVG_ELEMENT_RE = re.compile(
     r"<(?:path|circle|ellipse|rect|line|polyline|polygon)\b[^>]*>")
 _APERTURE_DEF_RE = re.compile(r"^%ADD(\d+)(.*)\*%$")
-_APERTURE_SELECT_RE = re.compile(r"^(?:G54)?D(\d+)\*$")
-# Optional modal interpolation prefix (G01 linear, G02/G03 arcs).
-_OPERATION_RE = re.compile(r"^(G0[123])?((?:[XYIJ]-?\d+)*)(D0[123])\*$")
+# Apertures are D10 and up; a bare D01/D02/D03 is a deprecated operation.
+_APERTURE_SELECT_RE = re.compile(r"^(?:G54)?D([1-9]\d+)\*$")
+_FORMAT_RE = re.compile(r"^%FS([LT])([AI])X(\d)(\d)Y(\d)(\d)\*%$")
+# Optional interpolation prefix (G01 linear, G02/G03 arcs), then any of
+# X/Y/I/J in that order, then the operation code.
+_OPERATION_RE = re.compile(
+    r"^(G0[123])?(?:X(-?\d+))?(?:Y(-?\d+))?(?:I(-?\d+))?(?:J(-?\d+))?(D0[123])\*$")
 _INTERPOLATION_RE = re.compile(r"^G0[123]\*$")
+# Attribute lines (%TF, %TA, %TO, %TD) carry metadata, no geometry.
+_ATTRIBUTE_RE = re.compile(r"^%T[FAOD].*\*%$")
+# Coordinates are compared in nanometres.
+_NM_PER_UNIT = {"MM": 1_000_000, "IN": 25_400_000}
 
 
 class StencilError(RuntimeError):
@@ -58,29 +67,58 @@ def svg_objects(text: str) -> set[str]:
     return set(_SVG_ELEMENT_RE.findall(text))
 
 
-def gerber_objects(text: str) -> set[tuple]:
+def gerber_objects(text: str, source: str = "gerber") -> set[tuple]:
     """The drawn objects of a gerber as comparable tuples.
 
-    Aperture numbers are replaced by their definitions: KiCad only defines
-    the apertures a file uses, so the same pad gets another D-code once
-    another pad is missing. A macro aperture (``%AM``, e.g. KiCad's
-    per-file ``FreePoly0``) is keyed by its macro body instead of its name,
-    so equal names with different shapes differ and a renumbered macro
-    with the same shape matches. Comments (with the creation date) are skipped.
-    Regions (``G36``…``G37``) are one object each.
+    The modal state is resolved first, so two files compare by geometry,
+    not by text: X/Y are modal (an omitted coordinate keeps its previous
+    value), coordinates are converted to absolute nanometres using the
+    ``%FS`` format and ``%MO`` unit, and every object carries the
+    interpolation mode (G01/G02/G03), the quadrant mode (G74/G75) and the
+    polarity in effect. A line draws from the current point, so the start
+    point is part of it.
+
+    Aperture numbers are replaced by their definitions (plus the unit):
+    KiCad only defines the apertures a file uses, so the same pad gets
+    another D-code once another pad is missing. A macro aperture (``%AM``,
+    e.g. KiCad's per-file ``FreePoly0``) is keyed by its macro body
+    instead of its name. Regions (``G36``…``G37``) are one object each.
+
+    Anything this parser cannot resolve safely (incremental or
+    trailing-zero format, coordinates before ``%FS``/``%MO``, step-repeat,
+    unknown commands, a draw without a current point) raises
+    :class:`StencilError` instead of being compared as text.
     """
+    def fail(lineno: int, why: str) -> StencilError:
+        return StencilError(f"{source}:{lineno}: {why}; refusing to compare "
+                            "this paste gerber")
+
     macros: dict[str, str] = {}
     macro: list[str] | None = None
-    apertures: dict[str, str] = {}
-    current = ""
+    apertures: dict[str, tuple] = {}
+    decimals: tuple[int, int] | None = None
+    unit: str | None = None
+    current: tuple | None = None
     polarity = "D"
-    point = ""
     interpolation = "G01"
-    region: list[str] | None = None
+    quadrant = "G75"
+    point: tuple[Fraction, Fraction] | None = None
+    region: list[tuple] | None = None
+    region_start: tuple | None = None
     objects: set[tuple] = set()
-    for raw in text.splitlines():
+
+    def coordinate(lineno: int, raw: str | None, axis: int) -> Fraction | None:
+        if raw is None:
+            return None
+        if decimals is None:
+            raise fail(lineno, "coordinate before %FS")
+        if unit is None:
+            raise fail(lineno, "coordinate before %MO")
+        return Fraction(int(raw) * _NM_PER_UNIT[unit], 10 ** decimals[axis])
+
+    for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
-        if not line or line.startswith("G04"):
+        if not line or line.startswith("G04") or line == "M02*":
             continue
         if macro is not None or line.startswith("%AM"):
             # %AM<name>*, body lines ..., closed by a line ending in "%"
@@ -91,40 +129,84 @@ def gerber_objects(text: str) -> set[tuple]:
                 macros[name] = "".join(body) + head[len(name) + 3:]
                 macro = None
             continue
-        if m := _APERTURE_DEF_RE.match(line):
+        if m := _FORMAT_RE.match(line):
+            zeros, notation, _, xdec, _, ydec = m.groups()
+            if notation != "A":
+                raise fail(lineno, "incremental coordinates (%FS…I…) not supported")
+            if zeros != "L":
+                raise fail(lineno, "trailing-zero omission (%FST…) not supported")
+            decimals = (int(xdec), int(ydec))
+        elif line in ("%MOMM*%", "%MOIN*%"):
+            unit = line[3:5]
+        elif _ATTRIBUTE_RE.match(line):
+            continue
+        elif m := _APERTURE_DEF_RE.match(line):
             definition = m.group(2)
             name, _, params = definition.partition(",")
             if name in macros:
                 # Key by macro body, not name: KiCad numbers FreePoly<n>
                 # per file, so the same shape can get another name.
                 definition = f"AM[{macros[name]}],{params}"
-            apertures[m.group(1)] = definition
-        elif line.startswith("%LP"):
-            polarity = line[3:4]
-        elif line == "G36*":
-            # The mode in effect at G36 shapes the first segments.
-            region = [interpolation]
-        elif line == "G37*":
-            objects.add(("region", polarity, tuple(region or ())))
-            region = None
-        elif region is not None:
-            region.append(line)
-            if m := (_INTERPOLATION_RE.match(line) or _OPERATION_RE.match(line)):
-                interpolation = (m.group(1) if m.re is _OPERATION_RE
-                                 else line[:3]) or interpolation
-        elif m := _APERTURE_SELECT_RE.match(line):
-            current = apertures.get(m.group(1), "D" + m.group(1))
+            apertures[m.group(1)] = (unit, definition)
+        elif line in ("%LPD*%", "%LPC*%"):
+            polarity = line[3]
+        elif line in ("G74*", "G75*"):
+            quadrant = line[:3]
         elif _INTERPOLATION_RE.match(line):
             interpolation = line[:3]
+        elif line == "G36*":
+            if region is not None:
+                raise fail(lineno, "nested G36")
+            region, region_start = [], point
+        elif line == "G37*":
+            if region is None:
+                raise fail(lineno, "G37 without G36")
+            # A region that does not open with a move starts at the
+            # current point, which then belongs to its shape.
+            if not region or region[0][0] != "move":
+                region.insert(0, ("start", region_start))
+            objects.add(("region", polarity, tuple(region)))
+            region = None
+        elif m := _APERTURE_SELECT_RE.match(line):
+            if m.group(1) not in apertures:
+                raise fail(lineno, f"undefined aperture D{m.group(1)}")
+            current = apertures[m.group(1)]
         elif m := _OPERATION_RE.match(line):
-            mode, coord, op = m.groups()
+            mode, rx, ry, ri, rj, op = m.groups()
             interpolation = mode or interpolation
-            if op == "D03":
-                objects.add(("flash", polarity, current, coord))
-            elif op == "D01":
-                # G02 and G03 with the same I/J are opposite arcs.
-                objects.add(("draw", polarity, current, interpolation, point, coord))
-            point = coord
+            x, y = coordinate(lineno, rx, 0), coordinate(lineno, ry, 1)
+            i, j = coordinate(lineno, ri, 0), coordinate(lineno, rj, 1)
+            if (x is None or y is None) and point is None:
+                raise fail(lineno, "coordinate omitted with no current point")
+            target = (point[0] if x is None else x, point[1] if y is None else y)
+            if op == "D01":
+                if point is None:
+                    raise fail(lineno, "draw without a current point")
+                if interpolation == "G01":
+                    segment = ("line", point, target)
+                else:
+                    segment = ("arc", interpolation, quadrant, point, target,
+                               i or Fraction(0), j or Fraction(0))
+                if region is not None:
+                    region.append(segment)
+                else:
+                    if current is None:
+                        raise fail(lineno, "draw without an aperture")
+                    objects.add((segment[0], polarity, current, *segment[1:]))
+            elif op == "D02":
+                if region is not None:
+                    region.append(("move", target))
+            else:
+                if region is not None:
+                    raise fail(lineno, "flash (D03) inside a region")
+                if current is None:
+                    raise fail(lineno, "flash without an aperture")
+                objects.add(("flash", polarity, current, *target))
+            point = target
+        else:
+            raise fail(lineno, f"unsupported gerber command {line[:40]!r}")
+    if region is not None:
+        raise fail(len(text.splitlines()), "G36 without G37")
     return objects
 
 
@@ -190,8 +272,10 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
         raise StencilError(
             f"Base export {base_dir} lacks paste gerber(s) "
             f"{', '.join(project + s for s in absent)}")
-    base_gerber_objs = {s: gerber_objects(b.decode("utf-8", errors="replace"))
-                        for s, b in base_gerbers.items()}
+    base_gerber_objs = {
+        s: gerber_objects(b.decode("utf-8", errors="replace"),
+                          source=f"base {project}{s}")
+        for s, b in base_gerbers.items()}
 
     def paste_suffix(name: str) -> str | None:
         return next((s for s in base_gerbers if name.endswith(s)), None)
@@ -230,7 +314,8 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
                     for name, s in members:
                         found.add(s)
                         text = z.read(name).decode("utf-8", errors="replace")
-                        objs = gerber_objects(text)
+                        objs = gerber_objects(
+                            text, source=f"variant '{v}' {zip_path}:{name}")
                         gerber_used[s] |= objs
                         extra = objs - base_gerber_objs[s]
                         if extra:
@@ -245,7 +330,7 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
             if s is None:
                 raise StencilError(f"Variant '{v}': {path} has no base counterpart")
             found.add(s)
-            objs = gerber_objects(_read(path))
+            objs = gerber_objects(_read(path), source=f"variant '{v}' {path}")
             gerber_used[s] |= objs
             extra = objs - base_gerber_objs[s]
             if extra:
