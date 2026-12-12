@@ -44,7 +44,9 @@ _SVG_ELEMENT_RE = re.compile(
     r"<(?:path|circle|ellipse|rect|line|polyline|polygon)\b[^>]*>")
 _APERTURE_DEF_RE = re.compile(r"^%ADD(\d+)(.*)\*%$")
 _APERTURE_SELECT_RE = re.compile(r"^(?:G54)?D(\d+)\*$")
-_OPERATION_RE = re.compile(r"^((?:[XYIJ]-?\d+)*)(D0[123])\*$")
+# Optional modal interpolation prefix (G01 linear, G02/G03 arcs).
+_OPERATION_RE = re.compile(r"^(G0[123])?((?:[XYIJ]-?\d+)*)(D0[123])\*$")
+_INTERPOLATION_RE = re.compile(r"^G0[123]\*$")
 
 
 class StencilError(RuntimeError):
@@ -73,6 +75,7 @@ def gerber_objects(text: str) -> set[tuple]:
     current = ""
     polarity = "D"
     point = ""
+    interpolation = "G01"
     region: list[str] | None = None
     objects: set[tuple] = set()
     for raw in text.splitlines():
@@ -107,12 +110,16 @@ def gerber_objects(text: str) -> set[tuple]:
             region.append(line)
         elif m := _APERTURE_SELECT_RE.match(line):
             current = apertures.get(m.group(1), "D" + m.group(1))
+        elif _INTERPOLATION_RE.match(line):
+            interpolation = line[:3]
         elif m := _OPERATION_RE.match(line):
-            coord, op = m.groups()
+            mode, coord, op = m.groups()
+            interpolation = mode or interpolation
             if op == "D03":
                 objects.add(("flash", polarity, current, coord))
             elif op == "D01":
-                objects.add(("draw", polarity, current, point, coord))
+                # G02 and G03 with the same I/J are opposite arcs.
+                objects.add(("draw", polarity, current, interpolation, point, coord))
             point = coord
     return objects
 

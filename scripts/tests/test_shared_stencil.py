@@ -110,6 +110,21 @@ def test_renumbered_macro_with_same_shape_matches():
     assert gerber_objects(renamed) == gerber_objects(_macro_gerber(shape))
 
 
+def _arc_gerber(mode_lines: str) -> str:
+    return (GERBER_HEAD.format(date="x") + "%ADD10C,0.100000*%\nD10*\nG75*\n"
+            + "X0Y0D02*\n" + mode_lines + "M02*\n")
+
+
+def test_arc_direction_is_part_of_a_draw():
+    cw = gerber_objects(_arc_gerber("G02*\nX2000Y0I1000J0D01*\n"))
+    ccw = gerber_objects(_arc_gerber("G03*\nX2000Y0I1000J0D01*\n"))
+    inline_ccw = gerber_objects(_arc_gerber("G03X2000Y0I1000J0D01*\n"))
+    line = gerber_objects(_arc_gerber("G01*\nX2000Y0D01*\n"))
+    assert cw != ccw
+    assert ccw == inline_ccw
+    assert len(cw) == len(line) == 1 and cw != line
+
+
 def test_single_line_macro_does_not_swallow_following_lines():
     text = (GERBER_HEAD.format(date="x") + "%AMDot*1,1,0.5,0,0*%\n"
             "%ADD10Dot*%\nD10*\nX1Y-1D03*\n%ADD11C,0.1*%\nD11*\nX2Y-2D03*\nM02*\n")
