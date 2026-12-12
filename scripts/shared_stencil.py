@@ -183,8 +183,13 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
         for zip_path in all_zips:
             try:
                 with zipfile.ZipFile(zip_path) as z:
-                    members = [(n, paste_suffix(n)) for n in z.namelist()]
-                    members = [(n, s) for n, s in members if s is not None]
+                    members = [(n, paste_suffix(n)) for n in z.namelist()
+                               if _PASTE_GERBER_RE.search(n)]
+                    for name, s in members:
+                        if s is None:
+                            raise StencilError(
+                                f"Variant '{v}': {zip_path}:{name} has no base "
+                                "counterpart")
                     for name, s in members:
                         found.add(s)
                         text = z.read(name).decode("utf-8", errors="replace")
@@ -216,14 +221,21 @@ def share_stencil(project: str, base_dir: Path, output_dir: Path,
         plan.append((svg_path, zips, loose))
 
     warnings: list[str] = []
-    unused = [(f"{base_svg_path}", len(base_svg_objs - svg_used), "element(s)")]
-    unused += [(f"{project}{s}", len(base_gerber_objs[s] - gerber_used[s]),
-                "paste opening(s)") for s in sorted(base_gerbers)]
-    for where, count, what in unused:
+    listed = ", ".join(variants)
+    svg_unused = len(base_svg_objs - svg_used)
+    if svg_unused:
+        # The render also holds silkscreen and outline: no paste claim here.
+        warnings.append(
+            f"Shared stencil: {base_svg_path} has {svg_unused} drawing "
+            f"element(s) that none of the variants {listed} draws. If these are "
+            "paste openings, a part fitted in the KiCad base design is DNP in "
+            "every listed variant; check the variants list or the DNP settings.")
+    for s in sorted(base_gerbers):
+        count = len(base_gerber_objs[s] - gerber_used[s])
         if count:
             warnings.append(
-                f"Shared stencil: {where} has {count} {what} that none of the "
-                f"variants {', '.join(variants)} uses (fitted in the KiCad base "
+                f"Shared stencil: {project}{s} has {count} paste opening(s) that "
+                f"none of the variants {listed} uses (fitted in the KiCad base "
                 "design but DNP in every listed variant). Those pads get paste "
                 "without a part; check the variants list or the DNP settings.")
 

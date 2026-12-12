@@ -166,7 +166,9 @@ def test_warns_about_base_openings_no_variant_uses(tmp_path):
     make_variant(output, "70cm", svg(PAD_A), gerber(FLASH_A))
     warnings = share_stencil(P, base, output, ["2m", "70cm"])
     assert len(warnings) == 2
-    assert "stencil_top.svg has 1 element(s)" in warnings[0]
+    assert "stencil_top.svg has 1 drawing element(s)" in warnings[0]
+    assert "get paste" not in warnings[0]
+    assert "Those pads get paste" in warnings[1]
     assert f"{P}-F_Paste.gtp has 1 paste opening(s)" in warnings[1]
     assert all("2m, 70cm" in w for w in warnings)
     # Still a warning, not an error: the stencil is written
@@ -238,6 +240,13 @@ def test_loose_paste_gerber_with_extra_pad_fails(device_tester):
     loose.write_text(gerber(FLASH_A, FLASH_B))
     with pytest.raises(StencilError, match=r"Slot-F_Paste\.gtp"):
         share_stencil(P, base, output, ["Slot"])
+
+
+def test_zip_paste_member_without_base_counterpart_fails(device_tester):
+    base, output, _, _ = device_tester
+    (base / "JLCPCB" / f"{P}-B_Paste.gbp").unlink()
+    with pytest.raises(StencilError, match=r"B_Paste\.gbp has no base counterpart"):
+        share_stencil(P, base, output, ["default", "Slot"])
 
 
 def test_zip_without_paste_is_left_untouched(device_tester):
