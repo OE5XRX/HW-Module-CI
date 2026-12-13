@@ -63,6 +63,7 @@ DEFAULT_PCB_SUPPLIER_NAME = "JLCPCB"
 # ---------------------------------------------------------------------------
 
 _failure_reported = False
+_collectors: list = []  # every ErrorCollector, so run() can flush them on a crash
 _MAX_REPORTED = 20
 
 
@@ -143,6 +144,7 @@ class ErrorCollector:
     def __init__(self) -> None:
         # (category, target, reason) — order preserved for the summary print.
         self.errors: list[tuple[str, str, str]] = []
+        _collectors.append(self)
 
     def add(self, category: str, target: str, reason: str) -> None:
         """Record one error. Never raises."""
@@ -1534,19 +1536,38 @@ def main_variants(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+class _LastError(logging.Handler):
+    """Remember the most recent ERROR record, for aborts that only log."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.message = ""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.message = record.getMessage()
+
+
 def run() -> None:
     """``main()`` with a guaranteed GitHub annotation on every failure path,
     so an abort never leaves the step red without a visible reason."""
+    last = _LastError()
+    log.addHandler(last)
+    _collectors.clear()
     try:
         main()
     except SystemExit as exc:
         if exc.code not in (None, 0) and not _failure_reported:
+            reason = last.message or "see the step log"
             report_failure("InvenTree sync failed",
-                           [f"bom_export aborted (exit {exc.code}); see the step log"])
+                           [f"bom_export aborted (exit {exc.code}): {reason}"])
         raise
     except Exception as exc:
-        report_failure("InvenTree sync failed", [f"{type(exc).__name__}: {exc}"])
+        collected = [f"[{c}] {t} — {r}" for col in _collectors for c, t, r in col.errors]
+        report_failure("InvenTree sync failed",
+                       [f"{type(exc).__name__}: {exc}", *collected])
         raise
+    finally:
+        log.removeHandler(last)
 
 
 if __name__ == "__main__":

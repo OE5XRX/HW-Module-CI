@@ -232,3 +232,28 @@ def test_scrub_ignores_short_secret(monkeypatch):
     monkeypatch.setenv("INVENTREE_API_TOKEN", "ab")
     monkeypatch.delenv("INVENTREE_API_HOST", raising=False)
     assert bom_export._scrub("table cab") == "table cab"
+
+
+def test_run_includes_last_logged_error_on_bare_exit(monkeypatch, capsys):
+    def boom():
+        bom_export.log.error("InvenTree category %r not found. Create it first.", "PCB")
+        sys.exit(1)
+
+    monkeypatch.setattr(bom_export, "main", boom)
+    with pytest.raises(SystemExit):
+        bom_export.run()
+    assert "category 'PCB' not found" in capsys.readouterr().err
+
+
+def test_run_flushes_collected_errors_on_uncaught_exception(monkeypatch, capsys):
+    def boom():
+        ErrorCollector().add("Parts", "R1", "no match")
+        c = bom_export._collectors[-1]
+        c.add("Parts", "R2", "no match either")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(bom_export, "main", boom)
+    with pytest.raises(RuntimeError):
+        bom_export.run()
+    err = capsys.readouterr().err
+    assert "RuntimeError: boom" in err and "[Parts] R1" in err and "[Parts] R2" in err
