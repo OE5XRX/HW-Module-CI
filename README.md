@@ -141,7 +141,7 @@ The consumer repo's release list (`gh release list` in the archive step) is read
 
 1. `ssh-keygen -t ed25519 -N "" -C hw-docs-deploy -f hw-docs-deploy`
 2. In `OE5XRX/OE5XRX.github.io` → Settings → Deploy keys: add `hw-docs-deploy.pub` with *Allow write access* (title e.g. `hw-docs-deploy-<year>`); keep the old key until the new one is verified.
-3. Org → Secrets → Actions: update `DOCS_DEPLOY_KEY` with the content of the private key file (visibility `all`).
+3. Org → Secrets → Actions: update `DOCS_DEPLOY_KEY` with the content of the private key file (leave the repository access setting unchanged).
 4. Verify (see below), then delete the old deploy key and shred the local key files.
 
 Verify without cutting a release: `gh workflow run create-release-docs.yaml -R OE5XRX/HW-Module-DeviceTester --ref <latest release tag>` (currently `v2.0`; use the newest tag, otherwise the run redeploys an older version of the docs). The run does a full release-docs pass: it redeploys that tag's docs to the website (`clean: true`) and re-syncs InvenTree. The archive step is skipped for an already-archived Major, the deploy step pushes over SSH.
