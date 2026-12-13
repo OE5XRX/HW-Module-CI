@@ -577,11 +577,15 @@ def find_parts_by_mpn(
     Used for BOM lines without an LCSC / Mouser SKU (no supplier API): the
     caller needs *every* candidate to tell "exactly one" from "none" and
     "ambiguous", so unlike :func:`find_part_by_mpn_and_manufacturer` this
-    returns a list (sorted by pk) and never swallows errors — a failed
-    lookup must not look like "no match".
+    returns a list (sorted by pk) and raises on HTTP errors — a failed
+    lookup must not look like "no match".  (The inventree client still
+    returns ``[]`` for a 2xx response that is not JSON; that reads as "no
+    match", which keeps the sync failing, only with a misleading reason.)
 
-    MPN and the optional *manufacturer_name* are compared case-insensitively
-    after stripping, post-filtered because some servers ignore ``MPN=``.
+    The server-side ``MPN=`` filter is exact and case-sensitive, so the query
+    uses ``search=`` (case-insensitive substring over MPN, part name, …) and
+    the real match is the post-filter: MPN and the optional
+    *manufacturer_name* compared case-insensitively after stripping.
 
     Raises ``requests`` errors (``raise_error=True``) and ``RuntimeError``
     when a candidate's manufacturer name cannot be resolved.
@@ -590,7 +594,7 @@ def find_parts_by_mpn(
     manufacturer_name = (manufacturer_name or "").strip()
     if not mpn:
         return []
-    candidates = ManufacturerPart.list(api, MPN=mpn, raise_error=True)
+    candidates = ManufacturerPart.list(api, search=mpn, raise_error=True)
     part_pks: set[int] = set()
     for mp in candidates:
         if (mp.MPN or "").strip().casefold() != mpn.casefold():

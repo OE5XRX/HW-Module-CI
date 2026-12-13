@@ -17,11 +17,11 @@ outputs:
     comment: 'Bill of Materials'
     type: bom
     options:
-      # KiBot's default grouping plus MPN: symbols that differ only in their
-      # MPN field (parts without LCSC/Mouser SKU, matched in InvenTree via
-      # the ManufacturerPart MPN) must stay separate BOM rows.
+      # KiBot's default grouping plus MPN/MANUFACTURER: symbols that differ
+      # only in these fields (parts without LCSC/Mouser SKU, matched in
+      # InvenTree via the ManufacturerPart) must stay separate BOM rows.
       group_fields: ['Part', 'Part Lib', 'Value', 'Footprint', 'Footprint Lib',
-                     'Voltage', 'Tolerance', 'Current', 'Power', 'MPN']
+                     'Voltage', 'Tolerance', 'Current', 'Power', 'MPN', 'MANUFACTURER']
       csv:
         hide_pcb_info: true
         hide_stats_info: true
@@ -31,11 +31,11 @@ outputs:
     comment: 'HTML BOM'
     type: bom
     options:
-      # KiBot's default grouping plus MPN: symbols that differ only in their
-      # MPN field (parts without LCSC/Mouser SKU, matched in InvenTree via
-      # the ManufacturerPart MPN) must stay separate BOM rows.
+      # KiBot's default grouping plus MPN/MANUFACTURER: symbols that differ
+      # only in these fields (parts without LCSC/Mouser SKU, matched in
+      # InvenTree via the ManufacturerPart) must stay separate BOM rows.
       group_fields: ['Part', 'Part Lib', 'Value', 'Footprint', 'Footprint Lib',
-                     'Voltage', 'Tolerance', 'Current', 'Power', 'MPN']
+                     'Voltage', 'Tolerance', 'Current', 'Power', 'MPN', 'MANUFACTURER']
       html:
         title: 'Bill of Materials'
         lcsc_link: 'LCSC'

@@ -82,10 +82,17 @@ def mfr_part(pk, mpn, part_pk, manufacturer_pk=1):
 @pytest.fixture
 def mp_api(monkeypatch):
     """Patch ManufacturerPart / Part / manufacturer names in client."""
-    state = SimpleNamespace(mps=[], names={1: "G-NiceRF", 2: "Other Corp"}, calls=[])
+    state = SimpleNamespace(mps=[], names={1: "G-NiceRF", 2: "Other Corp"}, calls=[],
+                            honour_filters=False)
 
     def mp_list(api, **kwargs):
         state.calls.append(kwargs)
+        if state.honour_filters:  # like InvenTree: MPN= exact, search= icontains
+            if "MPN" in kwargs:
+                return [m for m in state.mps if m.MPN == kwargs["MPN"]]
+            if "search" in kwargs:
+                return [m for m in state.mps
+                        if kwargs["search"].casefold() in m.MPN.casefold()]
         return list(state.mps)
 
     MP = MagicMock()
@@ -104,8 +111,15 @@ def test_find_parts_by_mpn_post_filters_and_dedupes(mp_api):
         mfr_part(3, "SA818S-U", 11),      # server ignored the MPN filter
     ]
     assert [p.pk for p in find_parts_by_mpn(MagicMock(), " SA818S-V ")] == [10]
-    assert mp_api.calls[0]["MPN"] == "SA818S-V"
+    assert mp_api.calls[0]["search"] == "SA818S-V"
     assert mp_api.calls[0]["raise_error"] is True
+
+
+def test_find_parts_by_mpn_case_and_whitespace_with_real_filtering(mp_api):
+    """The server's MPN= filter is exact; other spellings must still match."""
+    mp_api.honour_filters = True
+    mp_api.mps = [mfr_part(1, " sa818s-v", 10), mfr_part(2, "SA818S-V2", 11)]
+    assert [p.pk for p in find_parts_by_mpn(MagicMock(), "SA818S-V")] == [10]
 
 
 def test_find_parts_by_mpn_manufacturer_filter(mp_api):

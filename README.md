@@ -187,7 +187,7 @@ The InvenTree sync matches every BOM line via its `LCSC` / `MOUSER` SKU and crea
 | `MANUFACTURER` | `G-NiceRF` | optional; only narrows the lookup when the same MPN exists from several manufacturers |
 | `LCSC` / `MOUSER` | *(empty)* | a SKU always wins: with any SKU set, `MPN` is ignored |
 
-KiBot writes each field as a BOM CSV column (`MPN`, `MANUFACTURER`) as soon as one symbol carries it; the column name is matched case-insensitively. Modules without these fields are unaffected. Symbols that differ only in `MPN` are kept as separate BOM rows (`group_fields` in `kibot/production.kibot.yaml`). With design variants, set the field per variant (e.g. `SA818S-V` for `2m`, `SA818S-U` for `70cm`); differing MPNs make the line variant-specific.
+KiBot writes each field as a BOM CSV column (`MPN`, `MANUFACTURER`) as soon as one symbol carries it; the column name is matched case-insensitively. Modules without these fields are unaffected. Symbols that differ only in `MPN` or `MANUFACTURER` are kept as separate BOM rows (`group_fields` in `kibot/production.kibot.yaml`). With design variants, set the field per variant (e.g. `SA818S-V` for `2m`, `SA818S-U` for `70cm`); differing MPNs make the line variant-specific.
 
 **Matching** (a line without SKU but with `MPN`): exactly one InvenTree Part with a ManufacturerPart of that MPN (and manufacturer, if given) → used. No match, several matches or a failed lookup → the sync fails for that line (`[Parts] <ref> — MPN='…': …` in the job annotation and summary) and, as for any matching error, no BOM is reconciled. `--dry-run` reports the line as `Would REUSE:` or `Would FAIL:`. Lines with neither SKU nor `MPN` are still left out of the InvenTree BOM, as before.
 
