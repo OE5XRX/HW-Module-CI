@@ -470,12 +470,28 @@ def _stub_subprocess_for_main(monkeypatch, tags, target_repo_files=None):
     monkeypatch.setattr(subprocess, "check_output", fake_check_output)
     monkeypatch.setattr(subprocess, "check_call", fake_check_call)
     # Preserve the clone dir so test assertions can inspect it after main()
-    monkeypatch.setattr(shutil, "rmtree", lambda *a, **kw: None)
+    real_rmtree = shutil.rmtree
+
+    def keep_clone_rmtree(path, *a, **kw):
+        # Only the clone workdir survives; the SSH key dir must really go.
+        if Path(path).name.startswith("hwci-archive-"):
+            return None
+        return real_rmtree(path, *a, **kw)
+
+    monkeypatch.setattr(shutil, "rmtree", keep_clone_rmtree)
     return clone_dir_holder
+
+
+FAKE_KEY = (
+    "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+    "SECRETKEYMATERIALAAAA\n"
+    "-----END OPENSSH PRIVATE KEY-----"
+)
 
 
 def _set_env(monkeypatch, current_tag, repo_name="HW-Module-PowerBoard"):
     monkeypatch.setenv("GH_TOKEN", "fake-token")
+    monkeypatch.setenv("DOCS_DEPLOY_KEY", FAKE_KEY)
     monkeypatch.setenv("GITHUB_REF_NAME", current_tag)
     monkeypatch.setenv("REPO_NAME", repo_name)
     monkeypatch.setenv("TARGET_REPO", "OE5XRX/OE5XRX.github.io")
@@ -550,3 +566,238 @@ def test_main_existing_archive_guard(monkeypatch, capsys):
     archive_index = holder["path"] / "docs/remote-station/hardware/HW-Module-PowerBoard/v1/index.md"
     assert archive_index.read_text() == "already archived previously\n"
     assert "exists" in captured.out.lower() or "skip" in captured.out.lower()
+
+
+# ---------------------------------------------------------------------------
+# SSH deploy-key handling
+# ---------------------------------------------------------------------------
+
+import os  # noqa: E402
+import stat  # noqa: E402
+import shlex  # noqa: E402
+import subprocess  # noqa: E402
+
+import pytest  # noqa: E402
+
+
+def test_github_known_hosts_has_all_official_key_types():
+    lines = apm.GITHUB_KNOWN_HOSTS.strip().splitlines()
+    types = {line.split()[1] for line in lines}
+    assert types == {"ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"}
+    assert all(line.startswith("github.com ") for line in lines)
+
+
+def test_ssh_deploy_key_file_is_0600_and_newline_terminated():
+    with apm.ssh_deploy_env(FAKE_KEY) as env:
+        parts = shlex.split(env["GIT_SSH_COMMAND"])
+        key_path = Path(parts[parts.index("-i") + 1])
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        text = key_path.read_text()
+        assert text.endswith("-----END OPENSSH PRIVATE KEY-----\n")
+
+
+def test_ssh_deploy_key_normalises_crlf():
+    with apm.ssh_deploy_env(FAKE_KEY.replace("\n", "\r\n") + "\r\n") as env:
+        parts = shlex.split(env["GIT_SSH_COMMAND"])
+        key_path = Path(parts[parts.index("-i") + 1])
+        assert "\r" not in key_path.read_text()
+
+
+def test_ssh_command_is_strict_and_uses_only_the_deploy_key():
+    with apm.ssh_deploy_env(FAKE_KEY) as env:
+        cmd = env["GIT_SSH_COMMAND"]
+        parts = shlex.split(cmd)
+        assert parts[0] == "ssh"
+        assert "IdentitiesOnly=yes" in parts
+        assert "StrictHostKeyChecking=yes" in parts
+        assert "StrictHostKeyChecking=no" not in cmd
+        kh = [p for p in parts if p.startswith("UserKnownHostsFile=")]
+        assert len(kh) == 1
+        known_hosts = Path(kh[0].split("=", 1)[1])
+        assert known_hosts.read_text() == apm.GITHUB_KNOWN_HOSTS
+        assert "SECRETKEYMATERIAL" not in cmd
+
+
+def test_ssh_deploy_env_cleans_up_on_success():
+    with apm.ssh_deploy_env(FAKE_KEY) as env:
+        parts = shlex.split(env["GIT_SSH_COMMAND"])
+        key_path = Path(parts[parts.index("-i") + 1])
+        assert key_path.exists()
+    assert not key_path.exists()
+    assert not key_path.parent.exists()
+
+
+def test_ssh_deploy_env_cleans_up_on_exception():
+    with pytest.raises(RuntimeError):
+        with apm.ssh_deploy_env(FAKE_KEY) as env:
+            parts = shlex.split(env["GIT_SSH_COMMAND"])
+            key_path = Path(parts[parts.index("-i") + 1])
+            raise RuntimeError("boom")
+    assert not key_path.parent.exists()
+
+
+@pytest.mark.parametrize("bad", ["", "   \n", None])
+def test_ssh_deploy_env_rejects_empty_key(bad):
+    with pytest.raises(ValueError) as exc:
+        with apm.ssh_deploy_env(bad):
+            pass
+    assert "DOCS_DEPLOY_KEY" in str(exc.value)
+
+
+def test_ssh_deploy_env_preserves_parent_environment(monkeypatch):
+    monkeypatch.setenv("SOME_MARKER", "x")
+    with apm.ssh_deploy_env(FAKE_KEY) as env:
+        assert env["SOME_MARKER"] == "x"
+
+
+def test_ssh_deploy_env_does_not_leak_key_into_child_env(monkeypatch):
+    monkeypatch.setenv("DOCS_DEPLOY_KEY", FAKE_KEY)
+    with apm.ssh_deploy_env(FAKE_KEY) as env:
+        assert "DOCS_DEPLOY_KEY" not in env
+        assert "SECRETKEYMATERIAL" not in "".join(env.values())
+
+
+def _capture_calls(monkeypatch):
+    """Like _stub_subprocess_for_main, but records (args, env, key file
+    state) for every check_call."""
+    calls = []
+    holder = _stub_subprocess_for_main(
+        monkeypatch,
+        tags=["v1.0", "v2.0"],
+        target_repo_files={"index.md": "---\ntitle: P\n---\nlive\n"},
+    )
+    inner = subprocess.check_call
+
+    def recording(args, *a, **kw):
+        env = kw.get("env") or {}
+        key_mode = None
+        if "GIT_SSH_COMMAND" in env:
+            parts = shlex.split(env["GIT_SSH_COMMAND"])
+            kp = Path(parts[parts.index("-i") + 1])
+            key_mode = stat.S_IMODE(kp.stat().st_mode) if kp.exists() else None
+        calls.append((list(args), env.get("GIT_SSH_COMMAND"), key_mode))
+        return inner(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "check_call", recording)
+    return calls, holder
+
+
+def test_main_clones_and_pushes_over_ssh_with_key(monkeypatch):
+    calls, _ = _capture_calls(monkeypatch)
+    _set_env(monkeypatch, current_tag="v2.0")
+    assert apm.main() == 0
+    clone = next(c for c in calls if c[0][:2] == ["git", "clone"])
+    push = next(c for c in calls if "push" in c[0])
+    assert "git@github.com:OE5XRX/OE5XRX.github.io.git" in clone[0]
+    assert not any("x-access-token" in a for c in calls for a in c[0])
+    assert not any("https://" in a for c in calls for a in c[0])
+    for _args, ssh_cmd, key_mode in (clone, push):
+        assert ssh_cmd is not None
+        assert key_mode == 0o600
+
+
+def test_main_removes_key_file_afterwards(monkeypatch):
+    calls, _ = _capture_calls(monkeypatch)
+    _set_env(monkeypatch, current_tag="v2.0")
+    apm.main()
+    parts = shlex.split(next(c[1] for c in calls if c[1]))
+    assert not Path(parts[parts.index("-i") + 1]).exists()
+
+
+def test_main_never_prints_key_or_key_path(monkeypatch, capsys):
+    calls, _ = _capture_calls(monkeypatch)
+    _set_env(monkeypatch, current_tag="v2.0")
+    apm.main()
+    parts = shlex.split(next(c[1] for c in calls if c[1]))
+    key_path = parts[parts.index("-i") + 1]
+    out = capsys.readouterr()
+    for stream in (out.out, out.err):
+        assert "SECRETKEYMATERIAL" not in stream
+        assert key_path not in stream
+        assert "fake-token" not in stream
+
+
+def test_main_cleans_up_when_push_fails(monkeypatch, capsys):
+    calls, _ = _capture_calls(monkeypatch)
+    inner = subprocess.check_call
+
+    def failing(args, *a, **kw):
+        if "push" in args:
+            raise subprocess.CalledProcessError(1, ["git", "push"])
+        return inner(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "check_call", failing)
+    _set_env(monkeypatch, current_tag="v2.0")
+    with pytest.raises(subprocess.CalledProcessError):
+        apm.main()
+    parts = shlex.split(next(c[1] for c in calls if c[1]))
+    assert not Path(parts[parts.index("-i") + 1]).parent.exists()
+    out = capsys.readouterr()
+    assert "SECRETKEYMATERIAL" not in out.out + out.err
+
+
+def test_main_missing_key_fails_before_cloning(monkeypatch, capsys):
+    calls, _ = _capture_calls(monkeypatch)
+    _set_env(monkeypatch, current_tag="v2.0")
+    monkeypatch.delenv("DOCS_DEPLOY_KEY")
+    assert apm.main() == apm.EXIT_NO_KEY
+    assert "DOCS_DEPLOY_KEY" in capsys.readouterr().out
+    assert not any(c[0][:2] == ["git", "clone"] for c in calls)
+
+
+def test_main_noop_does_not_need_key(monkeypatch):
+    _stub_subprocess_for_main(monkeypatch, tags=["v1.0", "v1.1"])
+    _set_env(monkeypatch, current_tag="v1.1")
+    monkeypatch.delenv("DOCS_DEPLOY_KEY")
+    assert apm.main() == 0
+
+
+def test_main_gh_release_list_still_uses_gh_token(monkeypatch):
+    _stub_subprocess_for_main(monkeypatch, tags=["v1.0"])
+    _set_env(monkeypatch, current_tag="v1.0")
+    seen = {}
+    inner = subprocess.check_output
+
+    def spy(args, *a, **kw):
+        seen["env"] = kw.get("env")
+        return inner(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "check_output", spy)
+    apm.main()
+    # gh inherits GH_TOKEN (= github.token) from the process environment
+    assert seen["env"] is None
+    assert os.environ["GH_TOKEN"] == "fake-token"
+
+
+def test_main_no_child_process_inherits_the_key(monkeypatch):
+    seen = []
+    calls, _ = _capture_calls(monkeypatch)
+    inner_out = subprocess.check_output  # stub installed by _capture_calls
+
+    def spy_out(args, *a, **kw):
+        seen.append(kw.get("env") if kw.get("env") is not None else dict(os.environ))
+        return inner_out(args, *a, **kw)
+
+    inner_call = subprocess.check_call  # recording wrapper from _capture_calls
+
+    def spy_call(args, *a, **kw):
+        seen.append(kw.get("env") if kw.get("env") is not None else dict(os.environ))
+        return inner_call(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "check_output", spy_out)
+    monkeypatch.setattr(subprocess, "check_call", spy_call)
+    _set_env(monkeypatch, current_tag="v2.0")
+    assert apm.main() == 0
+    assert seen
+    for env in seen:
+        assert "DOCS_DEPLOY_KEY" not in env
+        assert "SECRETKEYMATERIAL" not in "".join(env.values())
+
+
+def test_main_all_git_commands_run_with_ssh_env(monkeypatch):
+    calls, _ = _capture_calls(monkeypatch)
+    _set_env(monkeypatch, current_tag="v2.0")
+    apm.main()
+    git_calls = [c for c in calls if c[0][0] == "git"]
+    assert len(git_calls) >= 5
+    assert all(c[1] for c in git_calls)

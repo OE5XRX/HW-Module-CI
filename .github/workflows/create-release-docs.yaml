@@ -15,7 +15,25 @@ jobs:
   export-ecad:
     name: Export ECAD
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
+      - name: Secret precheck — DOCS_DEPLOY_KEY must be available
+        shell: bash
+        env:
+          KEY: ${{ secrets.DOCS_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          # An empty ssh-key would make the deploy action silently fall
+          # back to the read-only job token and fail with an opaque 403.
+          if [ -z "${KEY:-}" ]; then
+            echo "::error::Org secret DOCS_DEPLOY_KEY is not visible to this repo."
+            echo "Check Org settings → Secrets and variables → Actions:"
+            echo "  - secret DOCS_DEPLOY_KEY exists"
+            echo "  - visibility includes this repository"
+            exit 1
+          fi
+
       - name: Setup
         id: setup
         uses: OE5XRX/HW-Module-CI/.github/actions/setup@main
@@ -106,7 +124,11 @@ jobs:
       - name: Archive previous Major on OE5XRX.github.io
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.DEPLOY_GH_TOKEN }}
+          # Release list of the consumer repo: the workflow's own token is
+          # enough (contents: read). Pushing to the website uses the SSH
+          # deploy key instead — no personal access token.
+          GH_TOKEN: ${{ github.token }}
+          DOCS_DEPLOY_KEY: ${{ secrets.DOCS_DEPLOY_KEY }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           REPO_NAME: ${{ github.event.repository.name }}
           TARGET_REPO: OE5XRX/OE5XRX.github.io
@@ -117,7 +139,9 @@ jobs:
       - name: Deploy to OE5XRX.github.io
         uses: JamesIves/github-pages-deploy-action@v4
         with:
-          token: ${{ secrets.DEPLOY_GH_TOKEN }}
+          # Deploy key `hw-docs-deploy` of OE5XRX/OE5XRX.github.io (write
+          # access, the only bypass of its main-protection ruleset).
+          ssh-key: ${{ secrets.DOCS_DEPLOY_KEY }}
           repository-name: OE5XRX/OE5XRX.github.io
           branch: main
           folder: output
@@ -125,6 +149,23 @@ jobs:
           clean: true
           clean-exclude: |
             v[0-9]*
+
+      - name: Drop deploy key from ssh-agent
+        # The deploy action leaves its ssh-agent (SSH_AUTH_SOCK) exported
+        # for the rest of the job. Later steps run third-party pip
+        # packages; they must not be able to push to the website.
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+            ssh-add -D || echo "::warning::ssh-add -D failed; deploy key may still be loaded in ssh-agent"
+          fi
+          if [ -n "${SSH_AGENT_PID:-}" ]; then
+            ssh-agent -k || echo "::warning::ssh-agent -k failed; agent still running"
+          fi
+          # Later steps must not even find the (dead or alive) agent socket.
+          echo "SSH_AUTH_SOCK=" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=" >> "$GITHUB_ENV"
 
       - name: Generate parts on InvenTree server
         # Variant mode only after a successful export: a failed shared-stencil

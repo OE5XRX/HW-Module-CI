@@ -43,7 +43,7 @@ jobs:
             echo "Check Org settings → Secrets and variables → Actions:"
             echo "  - secret DEPLOY_GH_TOKEN exists"
             echo "  - visibility includes this repository"
-            echo "  - PAT has contents:write + actions:write"
+            echo "  - PAT has Contents: Read and write on the HW-module repos"
             exit 1
           fi
 
@@ -65,7 +65,8 @@ jobs:
         id: compute
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.DEPLOY_GH_TOKEN }}
+          # Read-only release listing: the job token is enough.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 _ci/scripts/compute_next_version.py
@@ -74,6 +75,9 @@ jobs:
         if: steps.compute.outputs.bump_type != 'none' && steps.compute.outputs.bump_type != ''
         shell: bash
         env:
+          # The ONLY use of the PAT: a release created with GITHUB_TOKEN
+          # does not fire `release: published` in the consumer repo, so the
+          # docs workflow would never start.
           GH_TOKEN: ${{ secrets.DEPLOY_GH_TOKEN }}
           NEXT_TAG: ${{ steps.compute.outputs.next_tag }}
         run: |

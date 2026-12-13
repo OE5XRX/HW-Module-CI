@@ -131,10 +131,22 @@ Consumer workflows pin to `@main` (floating). Breaking changes pushed here affec
 
 The release workflow expects these secrets to be available org-wide:
 
-- `DEPLOY_GH_TOKEN` — fine-grained PAT with `contents:write` (deploy to `OE5XRX.github.io`) **and** `actions:write` (so Auto-Release-created tags trigger the downstream `release: published` event — the default `GITHUB_TOKEN` would not).
-- `INVENTREE_API_TOKEN`, `INVENTREE_API_HOST`, `MOUSER_API_KEY` — currently unused (InvenTree integration commented out in `create-release-docs.yaml` after the server was decommissioned 2026-05). Keep the secret slots reserved for when InvenTree comes back online.
+- `DOCS_DEPLOY_KEY` — private ed25519 SSH key; the public half is the write-enabled deploy key `hw-docs-deploy` on `OE5XRX/OE5XRX.github.io`. Used by `create-release-docs.yaml` for the website deploy (`JamesIves/github-pages-deploy-action` with `ssh-key:`) and for the Major-archive push (`scripts/archive_previous_major.py`). The website's `main-protection` ruleset lets the deploy key bypass it (the only bypass actor), so no personal account is involved. Currently visibility `all`, so any repo in the OE5XRX org can use it via `secrets: inherit`. Hardening option (least privilege): since this key is the website ruleset's only bypass, set the visibility to *Selected repositories* (all `HW-Module-*`, `HW-DebugBoard`, `HW-Module-Template`); then add every new module repo to the selection, and keep the selection when rotating the key.
+- `DEPLOY_GH_TOKEN` — fine-grained PAT, needed **only** for `gh release create` in `auto-release.yaml`: a release created with the default `GITHUB_TOKEN` does not fire the `release: published` event, so the consumer's `create-release-docs.yaml` would never start. Recommended scope: *Contents: Read and write* on the HW-module repos only — **not** on `OE5XRX.github.io` (website deploy and archive use `DOCS_DEPLOY_KEY`). Visibility `all`.
+- `INVENTREE_API_TOKEN`, `INVENTREE_API_HOST`, `MOUSER_API_KEY` — used by the InvenTree sync step of `create-release-docs.yaml`.
 
-`DEPLOY_GH_TOKEN` should have visibility `all` so any repo in the OE5XRX org can use it via `secrets: inherit`.
+The consumer repo's release list (`gh release list` in the archive step) is read with the workflow's own `github.token`; the job declares `permissions: contents: read`.
+
+### Rotating `DOCS_DEPLOY_KEY`
+
+1. `ssh-keygen -t ed25519 -N "" -C hw-docs-deploy -f hw-docs-deploy`
+2. In `OE5XRX/OE5XRX.github.io` → Settings → Deploy keys: add `hw-docs-deploy.pub` with *Allow write access* (title e.g. `hw-docs-deploy-<year>`); keep the old key until the new one is verified.
+3. Org → Secrets → Actions: update `DOCS_DEPLOY_KEY` with the content of the private key file (leave the repository access setting unchanged).
+4. Verify (see below), then delete the old deploy key and shred the local key files.
+
+Verify without cutting a release: `gh workflow run create-release-docs.yaml -R OE5XRX/HW-Module-DeviceTester --ref <latest release tag>` (currently `v2.0`; use the newest tag, otherwise the run redeploys an older version of the docs). The run does a full release-docs pass: it redeploys that tag's docs to the website (`clean: true`) and re-syncs InvenTree. The archive step is skipped for an already-archived Major, the deploy step pushes over SSH.
+
+The archive script pins GitHub's official SSH host keys (source: `https://api.github.com/meta`) and runs with `StrictHostKeyChecking=yes`; if GitHub ever rotates a key, refresh `GITHUB_KNOWN_HOSTS` in `scripts/archive_previous_major.py`.
 
 ## Layout of this repo
 
@@ -145,7 +157,7 @@ The release workflow expects these secrets to be available org-wide:
   workflows/
     kibot-check.yaml               # ERC + DRC preflight
     create-debug-docs.yaml         # On push to main → publish to gh-pages of caller
-    create-release-docs.yaml       # On release → deploy to OE5XRX.github.io + InvenTree sync
+    create-release-docs.yaml       # On release → deploy to OE5XRX.github.io (SSH deploy key) + InvenTree sync
     auto-release.yaml              # On workflow_dispatch → diff since last tag → gh release create
 kibot/
   production.kibot.yaml            # Full board production export

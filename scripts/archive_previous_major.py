@@ -10,7 +10,10 @@ currently being released. If that previous Major is lower than the
 current one → archive. Otherwise → noop.
 
 The archive itself is a git-clone + rsync + nav_exclude rewrite +
-commit + push on OE5XRX.github.io, authenticated via DEPLOY_GH_TOKEN.
+commit + push on OE5XRX.github.io over SSH, authenticated with the
+repo deploy key `hw-docs-deploy` (org secret DOCS_DEPLOY_KEY, passed in
+as env DOCS_DEPLOY_KEY). The release list is read with the workflow's
+own GITHUB_TOKEN (env GH_TOKEN) — no personal access token involved.
 
 Back-port limitation:
 The "previous release" is the highest-versioned tag other than the
@@ -25,15 +28,17 @@ ordering.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shlex
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 TAG_RE = re.compile(r"^v(\d+)\.(\d+)$")
 
@@ -205,11 +210,77 @@ def snapshot_consumer_dir(src: Path, dst: Path) -> None:
 
 CONSUMER_DOCS_BASE = Path("docs/remote-station/hardware")
 EXIT_DOWNGRADE = 2
+EXIT_NO_KEY = 3
+
+# Official GitHub SSH host keys, pinned so the clone/push can run with
+# StrictHostKeyChecking=yes. Source: https://api.github.com/meta
+# (`ssh_keys`), see also
+# https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+# Fingerprints: SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU (ed25519),
+# SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM (ecdsa),
+# SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s (rsa).
+# If GitHub rotates a key, git fails closed with a host-key error —
+# refresh these lines from the meta endpoint.
+GITHUB_KNOWN_HOSTS = (
+    "github.com ssh-ed25519 "
+    "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+    "github.com ecdsa-sha2-nistp256 "
+    "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=\n"
+    "github.com ssh-rsa "
+    "AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=\n"
+)
 
 
-def _git(args: List[str], cwd: Path) -> None:
+@contextlib.contextmanager
+def ssh_deploy_env(private_key: Optional[str]) -> Iterator[Dict[str, str]]:
+    """Yield an environment (copy of os.environ plus GIT_SSH_COMMAND) that
+    makes git use `private_key` as the only SSH identity.
+
+    The key is written to a 0600 file inside a private (0700) temp dir
+    together with a known_hosts file holding the pinned GitHub host keys;
+    host-key checking is strict. Everything is removed on exit, also when
+    the body raises. Neither the key nor its path is ever printed.
+    """
+    if private_key is None or not private_key.strip():
+        raise ValueError("DOCS_DEPLOY_KEY is empty or not set")
+    # Secrets pasted without a trailing newline (or with CRLF) make ssh
+    # reject the key with an opaque "invalid format" error.
+    key_text = private_key.replace("\r\n", "\n").strip() + "\n"
+
+    keydir = Path(tempfile.mkdtemp(prefix="hwci-sshkey-"))  # mode 0700
+    try:
+        key_file = keydir / "id_deploy"
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(key_text)
+        known_hosts = keydir / "known_hosts"
+        known_hosts.write_text(GITHUB_KNOWN_HOSTS, encoding="utf-8")
+        ssh_cmd = " ".join(
+            shlex.quote(part)
+            for part in (
+                "ssh",
+                "-i",
+                str(key_file),
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                f"UserKnownHostsFile={known_hosts}",
+            )
+        )
+        child_env = {
+            k: v for k, v in os.environ.items() if k != "DOCS_DEPLOY_KEY"
+        }
+        child_env["GIT_SSH_COMMAND"] = ssh_cmd
+        yield child_env
+    finally:
+        shutil.rmtree(keydir, ignore_errors=True)
+
+
+def _git(args: List[str], cwd: Path, env: Optional[Dict[str, str]] = None) -> None:
     """Run a git command inside `cwd` via subprocess.check_call."""
-    subprocess.check_call(["git", "-C", str(cwd)] + args)
+    subprocess.check_call(["git", "-C", str(cwd)] + args, env=env)
 
 
 def main() -> int:
@@ -217,7 +288,10 @@ def main() -> int:
     archive if needed, and exits 0 on success/noop or non-zero on
     error.
     """
-    token = os.environ["GH_TOKEN"]
+    # Take the key out of the process environment right away so no child
+    # (gh, rsync, git config/commit) inherits it; only the ssh identity
+    # file written by ssh_deploy_env() carries it.
+    deploy_key = os.environ.pop("DOCS_DEPLOY_KEY", "")
     current_tag = os.environ["GITHUB_REF_NAME"]
     repo_name = os.environ["REPO_NAME"]
     target_repo = os.environ.get("TARGET_REPO", "OE5XRX/OE5XRX.github.io")
@@ -260,64 +334,89 @@ def main() -> int:
         f"current={current_tag} (Major={current_major})"
     )
 
+    if not deploy_key.strip():
+        print(
+            "::error::DOCS_DEPLOY_KEY is not set — the org secret must be "
+            "visible to this repo (the archive step needs it to push)."
+        )
+        return EXIT_NO_KEY
+
     tmpdir = Path(tempfile.mkdtemp(prefix="hwci-archive-"))
     try:
-        clone_dst = tmpdir / "target"
-        subprocess.check_call(
-            [
-                "git",
-                "clone",
-                "--depth",
-                "1",
-                f"https://x-access-token:{token}@github.com/{target_repo}.git",
-                str(clone_dst),
-            ]
-        )
-        consumer_dir = clone_dst / CONSUMER_DOCS_BASE / repo_name
-        if not consumer_dir.is_dir():
-            print(
-                f"::notice::archive skip: consumer dir "
-                f"{CONSUMER_DOCS_BASE / repo_name} does not exist in "
-                f"target repo yet — nothing to archive."
+        with ssh_deploy_env(deploy_key) as env:
+            return _archive_over_ssh(
+                env, tmpdir, target_repo, repo_name, current_tag, prev_major
             )
-            return 0
-
-        if existing_archive_path(consumer_dir, prev_major):
-            print(
-                f"::notice::archive skip: "
-                f"{consumer_dir / f'v{prev_major}'} already exists "
-                "— preserving existing snapshot."
-            )
-            return 0
-
-        archive_dst = consumer_dir / f"v{prev_major}"
-        snapshot_consumer_dir(consumer_dir, archive_dst)
-        modified = rewrite_archived_markdown(archive_dst)
-        print(
-            f"::notice::archive snapshot complete: "
-            f"{archive_dst.relative_to(clone_dst)} "
-            f"({modified} md files marked nav_exclude)"
-        )
-
-        _git(["config", "user.name", "OE5XRX archive bot"], cwd=clone_dst)
-        _git(
-            ["config", "user.email", "noreply@oe5xrx.org"],
-            cwd=clone_dst,
-        )
-        _git(["add", str(archive_dst.relative_to(clone_dst))], cwd=clone_dst)
-        _git(
-            [
-                "commit",
-                "-m",
-                f"archive: snapshot {repo_name} at v{prev_major} "
-                f"before {current_tag} deploy",
-            ],
-            cwd=clone_dst,
-        )
-        _git(["push", "origin", "main"], cwd=clone_dst)
-        return 0
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _archive_over_ssh(
+    env: Dict[str, str],
+    tmpdir: Path,
+    target_repo: str,
+    repo_name: str,
+    current_tag: str,
+    prev_major: int,
+) -> int:
+    """Clone target_repo over SSH, snapshot the previous Major, push."""
+    clone_dst = tmpdir / "target"
+    subprocess.check_call(
+        [
+            "git",
+            "clone",
+            "--depth",
+            "1",
+            f"git@github.com:{target_repo}.git",
+            str(clone_dst),
+        ],
+        env=env,
+    )
+    consumer_dir = clone_dst / CONSUMER_DOCS_BASE / repo_name
+    if not consumer_dir.is_dir():
+        print(
+            f"::notice::archive skip: consumer dir "
+            f"{CONSUMER_DOCS_BASE / repo_name} does not exist in "
+            f"target repo yet — nothing to archive."
+        )
+        return 0
+
+    if existing_archive_path(consumer_dir, prev_major):
+        print(
+            f"::notice::archive skip: "
+            f"{consumer_dir / f'v{prev_major}'} already exists "
+            "— preserving existing snapshot."
+        )
+        return 0
+
+    archive_dst = consumer_dir / f"v{prev_major}"
+    snapshot_consumer_dir(consumer_dir, archive_dst)
+    modified = rewrite_archived_markdown(archive_dst)
+    print(
+        f"::notice::archive snapshot complete: "
+        f"{archive_dst.relative_to(clone_dst)} "
+        f"({modified} md files marked nav_exclude)"
+    )
+
+    _git(["config", "user.name", "OE5XRX archive bot"], cwd=clone_dst, env=env)
+    _git(
+        ["config", "user.email", "noreply@oe5xrx.org"],
+        cwd=clone_dst,
+        env=env,
+    )
+    _git(["add", str(archive_dst.relative_to(clone_dst))], cwd=clone_dst, env=env)
+    _git(
+        [
+            "commit",
+            "-m",
+            f"archive: snapshot {repo_name} at v{prev_major} "
+            f"before {current_tag} deploy",
+        ],
+        cwd=clone_dst,
+        env=env,
+    )
+    _git(["push", "origin", "main"], cwd=clone_dst, env=env)
+    return 0
 
 
 if __name__ == "__main__":
