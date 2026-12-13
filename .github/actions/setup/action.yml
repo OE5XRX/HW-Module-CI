@@ -17,10 +17,9 @@ runs:
       uses: actions/checkout@v6
       with:
         # The default (true) writes GITHUB_TOKEN as a basic-auth helper for
-        # github.com into .git/config, which then takes priority over any
-        # explicit token a later step (e.g. JamesIves deploy) tries to use
-        # via embedded URL credentials. Disable so the explicit-token path
-        # works for cross-repo deploys.
+        # github.com into .git/config. Later steps authenticate cross-repo
+        # pushes with their own SSH deploy key (DOCS_DEPLOY_KEY), so the
+        # job token must not linger in the checkout's git config.
         persist-credentials: false
 
     - name: Checkout HW-Module-CI at main
