@@ -30,12 +30,13 @@ def E(ref, value, qty=1, lcsc=(), mouser=()):
 
 
 def _parts(entries):
-    """Independent oracle: multiset of (reference, value, footprint, SKUs,
+    """Independent oracle: multiset of (reference, value, footprint, SKUs, MPN,
     qty per reference); rows that cannot be split count as a whole."""
     out = Counter()
     for e in entries:
         refs = re.findall(r"[^\s,]+", e.reference)
-        props = (e.kicad_value, e.kicad_footprint, tuple(e.lcsc), tuple(e.mouser))
+        props = (e.kicad_value, e.kicad_footprint, tuple(e.lcsc), tuple(e.mouser),
+                 e.mpn, e.manufacturer)
         if refs and e.qty % len(refs) == 0 and all("-" not in r for r in refs):
             for r in refs:
                 out[(r, *props, e.qty // len(refs))] += 1
@@ -241,7 +242,7 @@ def test_devicetester_v2_split():
 
 def test_bom_key_converts_lists_to_tuples():
     k = bom_key(E("U1", "SA818", qty=1, lcsc=("C1",), mouser=("M1", "M2")))
-    assert k == ("U1", "SA818", "FP", ("C1",), ("M1", "M2"), 1)
+    assert k == ("U1", "SA818", "FP", ("C1",), ("M1", "M2"), "", "", 1)
     hash(k)  # must be hashable for Counter
 
 

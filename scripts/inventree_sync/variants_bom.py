@@ -7,13 +7,13 @@ BOM inheritance only *adds* lines: a variant inherits every (inheritable) BOM
 line of its template and can add its own, but it cannot remove or override an
 inherited line. Therefore the template may only carry parts that are present,
 identical, in *every* variant (the intersection). Everything else - a part
-missing in some variant (DNP), a differing value/supplier number or a
+missing in some variant (DNP), a differing value/supplier number/MPN or a
 different quantity - goes to the individual variants.
 
 The comparison is per part, not per KiBot row: KiBot groups equal parts in
 one row ("C101 C201 C301"). If C201 is DNP in one variant, C101 and C301 are
 still common. Each row is broken into one unit per reference (reference,
-value, footprint, SKUs, quantity per reference); the units are compared as a
+value, footprint, SKUs, MPN, quantity per reference); the units are compared as a
 multiset and then grouped again by their source row ("C101 C301" on the
 template, "C201" on the variant). Inherited + own lines reproduce each
 variant's BOM exactly, per reference (see :func:`bom_units`).
@@ -39,6 +39,8 @@ def bom_key(e: BomEntry) -> tuple:
         e.kicad_footprint,
         tuple(e.lcsc),
         tuple(e.mouser),
+        e.mpn,
+        e.manufacturer,
         e.qty,
     )
 
@@ -58,7 +60,8 @@ def _units(e: BomEntry) -> list[tuple[tuple, str | None]]:
     ``None``) compared as a whole.
     """
     refs = split_references(e.reference)
-    props = (e.kicad_value, e.kicad_footprint, tuple(e.lcsc), tuple(e.mouser))
+    props = (e.kicad_value, e.kicad_footprint, tuple(e.lcsc), tuple(e.mouser),
+             e.mpn, e.manufacturer)
     if refs and e.qty % len(refs) == 0 and not any("-" in r for r in refs):
         per_ref = e.qty // len(refs)
         return [(("ref", ref, *props, per_ref), ref) for ref in refs]

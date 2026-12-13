@@ -5,6 +5,8 @@ bom_export.py – Export a KiCad BOM CSV to InvenTree.
 Creates a PCB part and an assembly part in InvenTree, then populates the BOM
 with all components from the CSV.  Any parts not yet present in InvenTree are
 created automatically (via LCSC / Mouser) before the BOM is assembled.
+Lines without any SKU but with an ``MPN`` field are matched to an existing
+Part via its ManufacturerPart and never created (see README).
 
 Variant mode (``--variants "2m,70cm" --output_dir output/``): one shared
 ``<P> PCB``, a template ``<P> Module`` carrying the BOM lines common to all
@@ -37,7 +39,9 @@ from inventree.part import BomItem, Part, PartCategory
 from inventree_sync import BomEntry, ensure_parts_exist
 from inventree_sync.attachments import attach_kibot_outputs
 from inventree_sync.categories import load_category_map
-from inventree_sync.client import ensure_related_parts, find_part_by_name_and_revision, get_or_create_supplier
+from inventree_sync.client import (
+    ensure_related_parts, find_part_by_name_and_revision, find_parts_by_mpn, get_or_create_supplier,
+)
 from inventree_sync.cost_report import generate_cost_report
 from inventree_sync.dry_run import DryRunReporter
 from inventree_sync.variants_bom import bom_key, split_variant_boms
@@ -198,11 +202,25 @@ def _split_sku_field(field: str) -> list[str]:
     return [s.strip() for s in field.split(",") if s.strip()]
 
 
+def _optional_column(fieldnames, name: str) -> Optional[str]:
+    """Header of the optional column *name* (case-insensitive: KiBot names
+    it after the KiCad field, in the spelling used there), or None."""
+    return next((f for f in fieldnames or []
+                 if f and f.strip().casefold() == name.casefold()), None)
+
+
 def load_bom(csv_path: str) -> list[BomEntry]:
-    """Parse the KiCad BOM CSV and return a list of BomEntry objects."""
+    """Parse the KiCad BOM CSV and return a list of BomEntry objects.
+
+    The ``MPN`` / ``MANUFACTURER`` columns are optional: KiBot only emits a
+    column when at least one symbol has that field, and older modules have
+    neither."""
     entries: list[BomEntry] = []
     with open(csv_path, newline="") as fh:
-        for row in csv.DictReader(fh):
+        reader = csv.DictReader(fh)
+        mpn_col = _optional_column(reader.fieldnames, "MPN")
+        mfr_col = _optional_column(reader.fieldnames, "MANUFACTURER")
+        for row in reader:
             entries.append(BomEntry(
                 reference=row["References"],
                 qty=int(row["Quantity Per PCB"]),
@@ -211,6 +229,8 @@ def load_bom(csv_path: str) -> list[BomEntry]:
                 kicad_footprint=row["Footprint"].strip(),
                 lcsc=_split_sku_field(row["LCSC"]),
                 mouser=_split_sku_field(row["MOUSER"]),
+                mpn=(row.get(mpn_col) or "").strip() if mpn_col else "",
+                manufacturer=(row.get(mfr_col) or "").strip() if mfr_col else "",
             ))
     log.info("Loaded %d BOM entries from %s", len(entries), csv_path)
     return entries
@@ -240,7 +260,12 @@ def match_supplier_parts(
         respond to an unsupported ``__in`` filter with HTTP 400 (which
         the InvenTree Python client silently converts to an empty list).
 
-    Errors (no matching SupplierPart for an entry with SKUs):
+    Entries without any SKU but with an MPN are then matched to an existing
+    Part via its ManufacturerPart (:func:`_match_by_mpn`); a SKU always takes
+    precedence, the MPN is never consulted for an entry that has one.
+
+    Errors (no matching SupplierPart for an entry with SKUs, or no / an
+    ambiguous MPN match):
       - With ``collector``: each entry is added to the collector; the
         function continues processing the rest. Caller is responsible for
         printing the summary and exiting non-zero.
@@ -292,14 +317,18 @@ def match_supplier_parts(
                 entry.inventree_part.append(part)
                 break
 
-    missing = [e for e in entries if not e.inventree_part and (e.lcsc or e.mouser)]
-    if not missing:
+    failures = [
+        (e, f"no InvenTree match (LCSC={e.lcsc}, Mouser={e.mouser})")
+        for e in entries if not e.inventree_part and (e.lcsc or e.mouser)
+    ]
+    failures += _match_by_mpn(api, entries, reporter)
+    if not failures:
         return
 
     # Dry-run guard: ensure_parts_exist already recorded CREATE for new
     # entries. Those have lcsc/mouser SKUs but `find_existing_part` missed
     # (truly new) → not yet in InvenTree → here they'd fall through into
-    # `missing`. Don't double-report them as FAIL — they ARE the
+    # `failures`. Don't double-report them as FAIL — they ARE the
     # CREATE entries from the prior step.
     already_creating: set[str] = set()
     if reporter is not None:
@@ -308,8 +337,7 @@ def match_supplier_parts(
             if r.category == "Parts" and r.action == "CREATE"
         }
 
-    for entry in missing:
-        reason = f"no InvenTree match (LCSC={entry.lcsc}, Mouser={entry.mouser})"
+    for entry, reason in failures:
         if reporter is not None:
             if entry.reference in already_creating:
                 continue  # ensure_parts_exist already recorded this as CREATE
@@ -318,11 +346,60 @@ def match_supplier_parts(
             log.error("No InvenTree part for %s — %s", entry.reference, reason)
             collector.add("Parts", entry.reference, reason)
         else:
-            log.error("No InvenTree part found for %s (LCSC=%s, Mouser=%s)",
-                      entry.reference, entry.lcsc, entry.mouser)
+            log.error("No InvenTree part found for %s — %s", entry.reference, reason)
             sys.exit(1)
     # In dry-run mode, the print_report+exit happens up in main().
     # With collector, the summary+exit happens in main() too.
+
+
+def _match_by_mpn(
+    api: InvenTreeAPI,
+    entries: list[BomEntry],
+    reporter: Optional["DryRunReporter"] = None,
+) -> list[tuple[BomEntry, str]]:
+    """Resolve entries without any SKU but with an MPN to an *existing* Part.
+
+    For suppliers without an API (AliExpress, …): the Part is looked up via
+    its ManufacturerPart (MPN, optionally narrowed by MANUFACTURER) and is
+    never created.  Exactly one Part → used (dry-run: REUSE); none, several
+    or a failed lookup → returned as ``(entry, reason)`` for the caller's
+    fail-closed error handling.  Each (MPN, manufacturer) is looked up once.
+    """
+    results: dict[tuple[str, str], list[Part] | Exception] = {}
+    failures: list[tuple[BomEntry, str]] = []
+    for entry in entries:
+        if entry.inventree_part or entry.lcsc or entry.mouser or not entry.mpn:
+            continue
+        key = (entry.mpn, entry.manufacturer)
+        if key not in results:
+            try:
+                results[key] = find_parts_by_mpn(api, entry.mpn, entry.manufacturer)
+            except Exception as exc:
+                results[key] = exc
+        found = results[key]
+        label = f"MPN={entry.mpn!r}" + (
+            f" (manufacturer {entry.manufacturer!r})" if entry.manufacturer else "")
+        if isinstance(found, Exception):
+            failures.append((entry, f"{label}: ManufacturerPart lookup failed ({found})"))
+        elif not found:
+            failures.append((entry, (
+                f"{label}: no InvenTree part with this ManufacturerPart. Parts "
+                "without LCSC/Mouser SKU are never auto-created: create the Part "
+                f"in InvenTree by hand with a ManufacturerPart MPN {entry.mpn!r} "
+                "(optionally a SupplierPart, e.g. AliExpress), see the "
+                "HW-Module-CI README")))
+        elif len(found) > 1:
+            pks = ", ".join(str(p.pk) for p in found)
+            failures.append((entry, (
+                f"{label}: {len(found)} InvenTree parts carry this ManufacturerPart "
+                f"(pk={pks}); set the MANUFACTURER field or remove the duplicate")))
+        else:
+            entry.inventree_part.append(found[0])
+            log.info("Matched %s via %s: pk=%s", entry.reference, label, found[0].pk)
+            if reporter is not None:
+                reporter.record("REUSE", "Parts", entry.reference,
+                                f"{label} → existing pk={found[0].pk}")
+    return failures
 
 
 # ---------------------------------------------------------------------------
