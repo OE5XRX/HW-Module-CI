@@ -132,7 +132,7 @@ Consumer workflows pin to `@main` (floating). Breaking changes pushed here affec
 The release workflow expects these secrets to be available org-wide:
 
 - `DOCS_DEPLOY_KEY` — private ed25519 SSH key; the public half is the write-enabled deploy key `hw-docs-deploy` on `OE5XRX/OE5XRX.github.io`. Used by `create-release-docs.yaml` for the website deploy (`JamesIves/github-pages-deploy-action` with `ssh-key:`) and for the Major-archive push (`scripts/archive_previous_major.py`). The website's `main-protection` ruleset lets the deploy key bypass it (the only bypass actor), so no personal account is involved. Visibility `all`, so any repo in the OE5XRX org can use it via `secrets: inherit`.
-- `DEPLOY_GH_TOKEN` — fine-grained PAT, **only** for `auto-release.yaml` (`contents:write` + `actions:write`): releases created with the default `GITHUB_TOKEN` do not fire the downstream `release: published` event. It is no longer used for the website deploy or the archive.
+- `DEPLOY_GH_TOKEN` — fine-grained PAT, needed **only** for `gh release create` in `auto-release.yaml`: a release created with the default `GITHUB_TOKEN` does not fire the `release: published` event, so the consumer's `create-release-docs.yaml` would never start. Recommended scope: *Contents: Read and write* on the HW-module repos only — **not** on `OE5XRX.github.io` (website deploy and archive use `DOCS_DEPLOY_KEY`). Visibility `all`.
 - `INVENTREE_API_TOKEN`, `INVENTREE_API_HOST`, `MOUSER_API_KEY` — used by the InvenTree sync step of `create-release-docs.yaml`.
 
 The consumer repo's release list (`gh release list` in the archive step) is read with the workflow's own `github.token`; the job declares `permissions: contents: read`.
