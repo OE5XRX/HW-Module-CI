@@ -158,11 +158,14 @@ jobs:
         shell: bash
         run: |
           if [ -n "${SSH_AUTH_SOCK:-}" ]; then
-            ssh-add -D || true
+            ssh-add -D || echo "::warning::ssh-add -D failed; deploy key may still be loaded in ssh-agent"
           fi
           if [ -n "${SSH_AGENT_PID:-}" ]; then
-            ssh-agent -k || true
+            ssh-agent -k || echo "::warning::ssh-agent -k failed; agent still running"
           fi
+          # Later steps must not even find the (dead or alive) agent socket.
+          echo "SSH_AUTH_SOCK=" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=" >> "$GITHUB_ENV"
 
       - name: Generate parts on InvenTree server
         # Variant mode only after a successful export: a failed shared-stencil

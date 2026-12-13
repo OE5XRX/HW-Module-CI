@@ -144,7 +144,7 @@ The consumer repo's release list (`gh release list` in the archive step) is read
 3. Org → Secrets → Actions: update `DOCS_DEPLOY_KEY` with the content of the private key file (visibility `all`).
 4. Verify (see below), then delete the old deploy key and shred the local key files.
 
-Verify without a release: `gh workflow run create-release-docs.yaml -R OE5XRX/HW-Module-DeviceTester --ref v2.0` — the archive step is skipped for an already-archived Major, the deploy step pushes over SSH.
+Verify without cutting a release: `gh workflow run create-release-docs.yaml -R OE5XRX/HW-Module-DeviceTester --ref <latest release tag>` (currently `v2.0`; use the newest tag, otherwise the run redeploys an older version of the docs). The run does a full release-docs pass: it redeploys that tag's docs to the website (`clean: true`) and re-syncs InvenTree. The archive step is skipped for an already-archived Major, the deploy step pushes over SSH.
 
 The archive script pins GitHub's official SSH host keys (source: `https://api.github.com/meta`) and runs with `StrictHostKeyChecking=yes`; if GitHub ever rotates a key, refresh `GITHUB_KNOWN_HOSTS` in `scripts/archive_previous_major.py`.
 
