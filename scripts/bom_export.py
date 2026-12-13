@@ -23,6 +23,7 @@ import csv
 import dataclasses
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Optional
@@ -61,27 +62,53 @@ DEFAULT_PCB_SUPPLIER_NAME = "JLCPCB"
 # ---------------------------------------------------------------------------
 
 _failure_reported = False
+_MAX_REPORTED = 20
+
+
+def _scrub(text: str) -> str:
+    """Remove the InvenTree host/token and any URL host from *text* before it
+    reaches a public annotation or step summary (exception strings of
+    ``requests`` embed the full URL)."""
+    for var in ("INVENTREE_API_HOST", "INVENTREE_API_TOKEN"):
+        value = os.environ.get(var, "").strip()
+        if value:
+            text = text.replace(value, "***")
+    return re.sub(r"(https?://)[^/\s'\"]+", r"\1***", text)
+
+
+def annotate_error(message: str, title: str = "") -> None:
+    """Print one ``::error::`` workflow command (scrubbed, escaped) and mark
+    the failure as reported so ``run()`` does not add a generic duplicate."""
+    global _failure_reported
+    _failure_reported = True
+    props = ""
+    if title:
+        props = " title=" + escape_annotation(title).replace(",", "%2C").replace(":", "%3A")
+    print(f"::error{props}::" + escape_annotation(_scrub(message)), file=sys.stderr)
 
 
 def report_failure(title: str, lines: list[str]) -> None:
     """Make a failed sync visible in the GitHub UI: one ``::error::``
     annotation plus a section in ``$GITHUB_STEP_SUMMARY`` (when set).
 
-    Only the given text is written — never environment, headers or the API
-    host.  Outside GitHub Actions the annotation is plain stderr text.
+    Only the given (scrubbed) text is written — never environment, headers
+    or the API host.  Outside GitHub Actions the annotation is plain stderr.
     """
-    global _failure_reported
-    _failure_reported = True
-    detail = "; ".join(lines)
-    print("::error title=" + escape_annotation(title).replace(",", "%2C").replace(":", "%3A")
-          + "::" + escape_annotation(detail), file=sys.stderr)
+    title = _scrub(title)
+    lines = [_scrub(line) for line in lines]
+    shown = lines[:_MAX_REPORTED]
+    more = len(lines) - len(shown)
+    detail = "; ".join(shown) + (f"; … and {more} more (see the step summary/log)" if more else "")
+    annotate_error(detail, title=title)
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
         return
     try:
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(f"### :x: {title}\n\n")
-            fh.writelines(f"- {line}\n" for line in lines)
+            for line in lines:
+                flat = " ".join(line.split()).replace("`", "'")
+                fh.write(f"- `{flat}`\n")
             fh.write("\n")
     except OSError as exc:
         log.warning("Failed to write GITHUB_STEP_SUMMARY: %s", exc)
@@ -1127,7 +1154,7 @@ def main() -> None:
     try:
         assembly = create_assembly_part(api, assembly_cat, args.name, args.version, args.assembly_image)
     except VariantSyncError as exc:
-        print("::error::" + escape_annotation(str(exc)), file=sys.stderr)
+        annotate_error(str(exc))
         sys.exit(1)
     stencil  = create_stencil_part(
         api, stencil_cat, args.name, args.version, args.stencil_image,
@@ -1183,7 +1210,7 @@ def _validate_variants(raw: str, name: str, project_file: Optional[str]) -> list
         return parse_variants(raw, available)
     except (VariantError, ValueError, KeyError) as exc:
         # print, not log: the "ERROR: " log prefix would hide the annotation.
-        print("::error::" + escape_annotation(f"Invalid --variants {raw!r}: {exc}"), file=sys.stderr)
+        annotate_error(f"Invalid --variants {raw!r}: {exc}")
         sys.exit(1)
 
 
@@ -1231,13 +1258,12 @@ def _load_variant_boms(output_dir: str, name: str, variants: list[str]) -> dict[
     for v in variants:
         csv_path = _variant_file(output_dir, name, v, "bom.csv")
         if not csv_path.is_file():
-            print("::error::" + escape_annotation(f"BOM for variant {v!r} not found: {csv_path}"), file=sys.stderr)
+            annotate_error(f"BOM for variant {v!r} not found: {csv_path}")
             sys.exit(1)
         problem = _bom_csv_problem(csv_path)
         if problem:
-            print("::error::" + escape_annotation(
-                f"BOM for variant {v!r} is not a KiBot BOM CSV: {csv_path}: {problem}"),
-                file=sys.stderr)
+            annotate_error(
+                f"BOM for variant {v!r} is not a KiBot BOM CSV: {csv_path}: {problem}")
             sys.exit(1)
         boms[v] = load_bom(str(csv_path))
     return boms
@@ -1441,7 +1467,7 @@ def main_variants(args: argparse.Namespace) -> None:
             for v in variants
         }
     except VariantSyncError as exc:
-        print("::error::" + escape_annotation(str(exc)), file=sys.stderr)
+        annotate_error(str(exc))
         sys.exit(1)
 
     _match_variant_entries(api, boms, category_map, collector=collector)

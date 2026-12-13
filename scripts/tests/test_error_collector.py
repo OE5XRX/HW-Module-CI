@@ -9,7 +9,15 @@ from pathlib import Path
 # Bootstrap sys.path so `bom_export` resolves when pytest runs from repo root.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import pytest
+
+import bom_export
 from bom_export import ErrorCollector
+
+
+@pytest.fixture(autouse=True)
+def _reset_failure_flag(monkeypatch):
+    monkeypatch.setattr(bom_export, "_failure_reported", False)
 
 
 def test_empty_collector_has_no_errors():
@@ -130,3 +138,67 @@ def test_run_does_not_double_report_or_report_success(monkeypatch, capsys):
     bom_export = _run_with(monkeypatch, lambda: None)
     bom_export.run()
     assert capsys.readouterr().err == ""
+
+
+def test_title_special_chars_escaped(monkeypatch, capsys):
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    bom_export.report_failure("a,b: c%", ["x"])
+    err = capsys.readouterr().err
+    assert err.startswith("::error title=a%2Cb%3A c%25::x")
+
+
+def test_host_token_and_url_scrubbed(tmp_path, monkeypatch, capsys):
+    summary = tmp_path / "s.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("INVENTREE_API_HOST", "https://inv.secret.example")
+    monkeypatch.setenv("INVENTREE_API_TOKEN", "tok123")
+    c = ErrorCollector()
+    c.add("BomItems", "T", "403 for url: https://inv.secret.example/api/bom/409/ tok123")
+    c.add("Parts", "U", "boom http://other.host:8080/x")
+    c.print_summary()
+    out = capsys.readouterr().err + summary.read_text()
+    assert "secret.example" not in out and "tok123" not in out and "other.host" not in out
+    assert "***/api/bom/409/" in out and "http://***/x" in out
+
+
+def test_markdown_summary_flattens_newlines_and_backticks(tmp_path, monkeypatch):
+    summary = tmp_path / "s.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    bom_export.report_failure("t", ["line1\nline2 `x` <b>"])
+    assert "- `line1 line2 'x' <b>`\n" in summary.read_text()
+
+
+def test_annotation_capped_summary_complete(tmp_path, monkeypatch, capsys):
+    summary = tmp_path / "s.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    bom_export.report_failure("t", [f"e{i}" for i in range(30)])
+    err = capsys.readouterr().err
+    assert "e19" in err and "e20" not in err and "and 10 more" in err
+    assert "e29" in summary.read_text()
+
+
+def test_unwritable_summary_does_not_raise(monkeypatch, capsys):
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", "/nonexistent-dir/x.md")
+    bom_export.report_failure("t", ["x"])
+    assert "::error" in capsys.readouterr().err
+
+
+def test_run_string_exit_code_annotated(monkeypatch, capsys):
+    def boom():
+        sys.exit("fatal text")
+
+    monkeypatch.setattr(bom_export, "main", boom)
+    with pytest.raises(SystemExit):
+        bom_export.run()
+    assert "exit fatal text" in capsys.readouterr().err
+
+
+def test_run_no_duplicate_after_pre_annotated_exit(monkeypatch, capsys):
+    def early():
+        bom_export.annotate_error("BOM for variant 'x' not found")
+        sys.exit(1)
+
+    monkeypatch.setattr(bom_export, "main", early)
+    with pytest.raises(SystemExit):
+        bom_export.run()
+    assert capsys.readouterr().err.count("::error") == 1

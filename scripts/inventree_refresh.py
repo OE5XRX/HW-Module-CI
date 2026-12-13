@@ -208,12 +208,13 @@ def main() -> int:
         "Refresh complete: %d refreshed, %d skipped, %d errors",
         refreshed, skipped, errors,
     )
-    # Total failure (every part errored) → exit 1; the workflow step has no
-    # continue-on-error, so the run goes red and the annotation says why.
-    # Partial failures (some parts errored, some refreshed) return 0 with a
-    # warning annotation — noise, not a blocker.
+    # No part refreshed and at least one errored → exit 1; the workflow step
+    # has no continue-on-error, so the run goes red and the annotation says
+    # why. Partial failures (some refreshed) return 0 with a warning
+    # annotation — noise, not a blocker.
     if errors > 0 and refreshed == 0:
-        print(f"::error title=InvenTree refresh failed::all {errors} part(s) failed to refresh",
+        print(f"::error title=InvenTree refresh failed::{errors} part(s) failed and none was refreshed "
+              f"({skipped} skipped)",
               file=sys.stderr)
         return 1
     if errors > 0:
