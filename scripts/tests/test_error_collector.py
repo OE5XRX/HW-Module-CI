@@ -218,3 +218,17 @@ def test_scrub_unknown_host_pattern_without_env(monkeypatch):
     monkeypatch.delenv("INVENTREE_API_HOST", raising=False)
     monkeypatch.delenv("INVENTREE_API_TOKEN", raising=False)
     assert "other.example" not in bom_export._scrub("Pool(host='other.example', port=1)")
+
+
+def test_scrub_mouser_key_and_apikey_query(monkeypatch):
+    monkeypatch.setenv("MOUSER_API_KEY", "abcdef-123456")
+    monkeypatch.delenv("INVENTREE_API_HOST", raising=False)
+    monkeypatch.delenv("INVENTREE_API_TOKEN", raising=False)
+    out = bom_export._scrub("GET /search?apiKey=zzz999&x=1 key abcdef-123456")
+    assert "zzz999" not in out and "abcdef-123456" not in out and "x=1" in out
+
+
+def test_scrub_ignores_short_secret(monkeypatch):
+    monkeypatch.setenv("INVENTREE_API_TOKEN", "ab")
+    monkeypatch.delenv("INVENTREE_API_HOST", raising=False)
+    assert bom_export._scrub("table cab") == "table cab"

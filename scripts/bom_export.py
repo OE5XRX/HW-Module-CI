@@ -70,7 +70,9 @@ def _scrub(text: str) -> str:
     """Remove the InvenTree host/token and any URL host from *text* before it
     reaches a public annotation or step summary (exception strings of
     ``requests``/``urllib3`` embed the URL or a scheme-less ``host='…'``)."""
-    secrets = [os.environ.get("INVENTREE_API_TOKEN", "").strip()]
+    # Short values are skipped: replacing a 2-char "secret" would mangle text.
+    secrets = [os.environ.get(v, "").strip() for v in ("INVENTREE_API_TOKEN", "MOUSER_API_KEY")]
+    secrets = [v for v in secrets if len(v) >= 6]
     host = os.environ.get("INVENTREE_API_HOST", "").strip()
     if host:
         secrets += [host, urlparse(host if "//" in host else "//" + host).hostname or ""]
@@ -78,6 +80,7 @@ def _scrub(text: str) -> str:
     for value in sorted(filter(None, secrets), key=len, reverse=True):
         text = text.replace(value, "***")
     text = re.sub(r"(https?://)[^/\s'\"]+", r"\1***", text)
+    text = re.sub(r"(?i)(api[_-]?key=)[^&\s'\"]+", r"\1***", text)
     return re.sub(r"(host=)(['\"]?)[^'\"\s,)]+", r"\1\2***", text)
 
 

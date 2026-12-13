@@ -170,6 +170,25 @@ def refresh_part(
 
 
 def main() -> int:
+    """Run the refresh; every failure path leaves a ``::error::`` annotation.
+
+    Unexpected exceptions are reported by type only — their text may embed
+    the (secret) InvenTree URL; the full traceback stays in the step log,
+    where Actions masks secrets.
+    """
+    try:
+        rc = _main()
+    except Exception as exc:
+        print(f"::error title=InvenTree refresh crashed::{type(exc).__name__}; see the step log",
+              file=sys.stderr)
+        raise
+    if rc == 2:
+        print("::error title=InvenTree refresh misconfigured::INVENTREE_API_HOST not set",
+              file=sys.stderr)
+    return rc
+
+
+def _main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     if not os.environ.get("INVENTREE_API_HOST"):
         log.error("INVENTREE_API_HOST not set")
