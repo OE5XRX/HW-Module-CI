@@ -26,6 +26,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 from typing import Optional
 
 import requests
@@ -68,12 +69,16 @@ _MAX_REPORTED = 20
 def _scrub(text: str) -> str:
     """Remove the InvenTree host/token and any URL host from *text* before it
     reaches a public annotation or step summary (exception strings of
-    ``requests`` embed the full URL)."""
-    for var in ("INVENTREE_API_HOST", "INVENTREE_API_TOKEN"):
-        value = os.environ.get(var, "").strip()
-        if value:
-            text = text.replace(value, "***")
-    return re.sub(r"(https?://)[^/\s'\"]+", r"\1***", text)
+    ``requests``/``urllib3`` embed the URL or a scheme-less ``host='…'``)."""
+    secrets = [os.environ.get("INVENTREE_API_TOKEN", "").strip()]
+    host = os.environ.get("INVENTREE_API_HOST", "").strip()
+    if host:
+        secrets += [host, urlparse(host if "//" in host else "//" + host).hostname or ""]
+    # Longest first, so "https://h/" is masked as a whole before bare "h".
+    for value in sorted(filter(None, secrets), key=len, reverse=True):
+        text = text.replace(value, "***")
+    text = re.sub(r"(https?://)[^/\s'\"]+", r"\1***", text)
+    return re.sub(r"(host=)(['\"]?)[^'\"\s,)]+", r"\1\2***", text)
 
 
 def annotate_error(message: str, title: str = "") -> None:

@@ -202,3 +202,19 @@ def test_run_no_duplicate_after_pre_annotated_exit(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         bom_export.run()
     assert capsys.readouterr().err.count("::error") == 1
+
+
+def test_scrub_schemeless_host_in_connection_errors(monkeypatch):
+    monkeypatch.setenv("INVENTREE_API_HOST", "https://inv.secret.example/")
+    monkeypatch.delenv("INVENTREE_API_TOKEN", raising=False)
+    msg = ("HTTPSConnectionPool(host='inv.secret.example', port=443): Max retries "
+           "(Caused by NameResolutionError: Failed to resolve 'inv.secret.example')")
+    out = bom_export._scrub(msg)
+    assert "secret.example" not in out
+    assert "port=443" in out
+
+
+def test_scrub_unknown_host_pattern_without_env(monkeypatch):
+    monkeypatch.delenv("INVENTREE_API_HOST", raising=False)
+    monkeypatch.delenv("INVENTREE_API_TOKEN", raising=False)
+    assert "other.example" not in bom_export._scrub("Pool(host='other.example', port=1)")
