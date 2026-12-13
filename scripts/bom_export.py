@@ -1553,6 +1553,8 @@ def run() -> None:
     last = _LastError()
     log.addHandler(last)
     _collectors.clear()
+    global _failure_reported
+    _failure_reported = False
     try:
         main()
     except SystemExit as exc:
@@ -1562,7 +1564,9 @@ def run() -> None:
                            [f"bom_export aborted (exit {exc.code}): {reason}"])
         raise
     except Exception as exc:
-        collected = [f"[{c}] {t} — {r}" for col in _collectors for c, t, r in col.errors]
+        # Already listed by print_summary() if the failure was reported.
+        collected = [] if _failure_reported else [
+            f"[{c}] {t} — {r}" for col in _collectors for c, t, r in col.errors]
         report_failure("InvenTree sync failed",
                        [f"{type(exc).__name__}: {exc}", *collected])
         raise

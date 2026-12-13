@@ -257,3 +257,33 @@ def test_run_flushes_collected_errors_on_uncaught_exception(monkeypatch, capsys)
         bom_export.run()
     err = capsys.readouterr().err
     assert "RuntimeError: boom" in err and "[Parts] R1" in err and "[Parts] R2" in err
+
+
+def test_run_resets_flag_between_invocations(monkeypatch, capsys):
+    monkeypatch.setattr(bom_export, "_failure_reported", True)  # stale state
+
+    def boom():
+        sys.exit(1)
+
+    monkeypatch.setattr(bom_export, "main", boom)
+    with pytest.raises(SystemExit):
+        bom_export.run()
+    assert "::error" in capsys.readouterr().err
+
+
+def test_run_does_not_relist_already_reported_collector_errors(monkeypatch, capsys):
+    def boom():
+        c = ErrorCollector()
+        c.add("Parts", "R1", "no match")
+        c.print_summary()
+        raise RuntimeError("later")
+
+    monkeypatch.setattr(bom_export, "main", boom)
+    with pytest.raises(RuntimeError):
+        bom_export.run()
+    assert capsys.readouterr().err.count("[Parts] R1") == 1
+
+
+def test_scrub_masks_every_url_host_by_design():
+    # Deliberately broad: any URL host in an error text may be the secret one.
+    assert bom_export._scrub("see https://docs.example.org/x") == "see https://***/x"
