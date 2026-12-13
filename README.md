@@ -169,6 +169,28 @@ scripts/
   tests/                           # pytest suite for the helper scripts
 ```
 
+## Parts without LCSC/Mouser SKU (AliExpress & co.)
+
+The InvenTree sync matches every BOM line via its `LCSC` / `MOUSER` SKU and creates missing Parts from those supplier APIs. Suppliers without an API (AliExpress, the manufacturer's own shop, …) are handled through the manufacturer part number instead. Such a Part is **never created automatically**: it has to exist in InvenTree before the release.
+
+**1. In InvenTree** (once per part, e.g. the G-NiceRF SA818S-V):
+
+1. *Parts* → the suitable category → *New Part*: name (e.g. `SA818S-V`), description, `Component` and `Purchaseable` ticked.
+2. On the new Part, tab *Manufacturers* → *New Manufacturer Part*: manufacturer `G-NiceRF` (a Company with *is manufacturer*; create it if missing), **MPN `SA818S-V`**.
+3. Optional, for ordering and the cost report: tab *Suppliers* → *New Supplier Part*: supplier `AliExpress` (a Company with *is supplier*), SKU = the AliExpress item ID, link = the listing URL, price breaks entered by hand.
+
+**2. In KiCad**, on the symbol:
+
+| Field | Value | |
+|---|---|---|
+| `MPN` | `SA818S-V` | required; must equal the ManufacturerPart MPN (case-insensitive) |
+| `MANUFACTURER` | `G-NiceRF` | optional; only narrows the lookup when the same MPN exists from several manufacturers |
+| `LCSC` / `MOUSER` | *(empty)* | a SKU always wins: with any SKU set, `MPN` is ignored |
+
+KiBot writes each field as a BOM CSV column (`MPN`, `MANUFACTURER`) as soon as one symbol carries it; the column name is matched case-insensitively. Modules without these fields are unaffected. Symbols that differ only in `MPN` or `MANUFACTURER` are kept as separate BOM rows (`group_fields` in `kibot/production.kibot.yaml`). With design variants, set the field per variant (e.g. `SA818S-V` for `2m`, `SA818S-U` for `70cm`); differing MPNs make the line variant-specific.
+
+**Matching** (a line without SKU but with `MPN`): exactly one InvenTree Part with a ManufacturerPart of that MPN (and manufacturer, if given) → used. No match, several matches or a failed lookup → the sync fails for that line (`[Parts] <ref> — MPN='…': …` in the job annotation and summary) and, as for any matching error, no BOM is reconciled. `--dry-run` reports the line as `Would REUSE:` or `Would FAIL:`. Lines with neither SKU nor `MPN` are still left out of the InvenTree BOM, as before.
+
 ## Importing historical supplier orders
 
 `scripts/import_supplier_order.py` migrates Mouser-XLS or LCSC-CSV order

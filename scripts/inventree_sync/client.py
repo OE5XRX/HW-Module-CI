@@ -569,6 +569,50 @@ def find_part_by_mpn_and_manufacturer(
     return None
 
 
+def find_parts_by_mpn(
+    api: InvenTreeAPI, mpn: str, manufacturer_name: str = ""
+) -> list[Part]:
+    """All distinct Parts with a ManufacturerPart whose MPN is *mpn*.
+
+    Used for BOM lines without an LCSC / Mouser SKU (no supplier API): the
+    caller needs *every* candidate to tell "exactly one" from "none" and
+    "ambiguous", so unlike :func:`find_part_by_mpn_and_manufacturer` this
+    returns a list (sorted by pk) and raises on HTTP errors — a failed
+    lookup must not look like "no match".  (The inventree client still
+    returns ``[]`` for a 2xx response that is not JSON; that reads as "no
+    match", which keeps the sync failing, only with a misleading reason.)
+
+    The server-side ``MPN=`` filter is exact and case-sensitive, so the query
+    uses ``search=`` (case-insensitive substring over MPN, part name, …) and
+    the real match is the post-filter: MPN and the optional
+    *manufacturer_name* compared case-insensitively after stripping.
+
+    Raises ``requests`` errors (``raise_error=True``) and ``RuntimeError``
+    when a candidate's manufacturer name cannot be resolved.
+    """
+    mpn = (mpn or "").strip()
+    manufacturer_name = (manufacturer_name or "").strip()
+    if not mpn:
+        return []
+    candidates = ManufacturerPart.list(api, search=mpn, raise_error=True)
+    part_pks: set[int] = set()
+    for mp in candidates:
+        if (mp.MPN or "").strip().casefold() != mpn.casefold():
+            continue
+        if manufacturer_name:
+            if mp.manufacturer is None:
+                continue  # no manufacturer set: cannot match a given name
+            mfr = _resolve_manufacturer_name(api, int(mp.manufacturer))
+            if not mfr:
+                raise RuntimeError(
+                    f"cannot resolve manufacturer pk={mp.manufacturer} of "
+                    f"ManufacturerPart pk={mp.pk}")
+            if mfr.casefold() != manufacturer_name.casefold():
+                continue
+        part_pks.add(int(mp.part))
+    return [Part(api, pk=pk) for pk in sorted(part_pks)]
+
+
 # Process-lifetime cache: template names → ParameterTemplate.  A typical
 # BOM sync hits the same template names (Resistance, Tolerance, Package, …)
 # hundreds of times across Parts. On servers that ignore the `name=` filter

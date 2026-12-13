@@ -133,6 +133,11 @@ def ensure_parts_exist(
         kicad_footprint: str = getattr(entry, "kicad_footprint", "")
 
         if not lcsc_skus and not mouser_skus:
+            # No supplier API to fetch from: an MPN-only entry is resolved
+            # (or reported) later by match_supplier_parts, never created.
+            if getattr(entry, "mpn", ""):
+                logger.debug("No SKU, MPN %r matched later: %s", entry.mpn, entry.reference)
+                continue
             if reporter is not None:
                 reporter.record("SKIP", "Parts", entry.reference, "no SKU")
             logger.debug("Skipping part with no SKUs: %s", entry.reference)

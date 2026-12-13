@@ -40,3 +40,7 @@ class BomEntry:
     lcsc: list = field(default_factory=list)
     mouser: list = field(default_factory=list)
     inventree_part: list = field(default_factory=list)  # list[Part]
+    # Optional KiCad fields MPN / MANUFACTURER: match a line without
+    # LCSC / Mouser SKU to an existing Part via its ManufacturerPart.
+    mpn: str = ""
+    manufacturer: str = ""
