@@ -18,6 +18,22 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Secret precheck — DOCS_DEPLOY_KEY must be available
+        shell: bash
+        env:
+          KEY: ${{ secrets.DOCS_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          # An empty ssh-key would make the deploy action silently fall
+          # back to the read-only job token and fail with an opaque 403.
+          if [ -z "${KEY:-}" ]; then
+            echo "::error::Org secret DOCS_DEPLOY_KEY is not visible to this repo."
+            echo "Check Org settings → Secrets and variables → Actions:"
+            echo "  - secret DOCS_DEPLOY_KEY exists"
+            echo "  - visibility includes this repository"
+            exit 1
+          fi
+
       - name: Setup
         id: setup
         uses: OE5XRX/HW-Module-CI/.github/actions/setup@main
@@ -133,6 +149,20 @@ jobs:
           clean: true
           clean-exclude: |
             v[0-9]*
+
+      - name: Drop deploy key from ssh-agent
+        # The deploy action leaves its ssh-agent (SSH_AUTH_SOCK) exported
+        # for the rest of the job. Later steps run third-party pip
+        # packages; they must not be able to push to the website.
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${SSH_AUTH_SOCK:-}" ]; then
+            ssh-add -D || true
+          fi
+          if [ -n "${SSH_AGENT_PID:-}" ]; then
+            ssh-agent -k || true
+          fi
 
       - name: Generate parts on InvenTree server
         # Variant mode only after a successful export: a failed shared-stencil

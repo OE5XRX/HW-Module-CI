@@ -767,3 +767,37 @@ def test_main_gh_release_list_still_uses_gh_token(monkeypatch):
     # gh inherits GH_TOKEN (= github.token) from the process environment
     assert seen["env"] is None
     assert os.environ["GH_TOKEN"] == "fake-token"
+
+
+def test_main_no_child_process_inherits_the_key(monkeypatch):
+    seen = []
+    calls, _ = _capture_calls(monkeypatch)
+    inner_out = subprocess.check_output  # stub installed by _capture_calls
+
+    def spy_out(args, *a, **kw):
+        seen.append(kw.get("env") if kw.get("env") is not None else dict(os.environ))
+        return inner_out(args, *a, **kw)
+
+    inner_call = subprocess.check_call  # recording wrapper from _capture_calls
+
+    def spy_call(args, *a, **kw):
+        seen.append(kw.get("env") if kw.get("env") is not None else dict(os.environ))
+        return inner_call(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "check_output", spy_out)
+    monkeypatch.setattr(subprocess, "check_call", spy_call)
+    _set_env(monkeypatch, current_tag="v2.0")
+    assert apm.main() == 0
+    assert seen
+    for env in seen:
+        assert "DOCS_DEPLOY_KEY" not in env
+        assert "SECRETKEYMATERIAL" not in "".join(env.values())
+
+
+def test_main_all_git_commands_run_with_ssh_env(monkeypatch):
+    calls, _ = _capture_calls(monkeypatch)
+    _set_env(monkeypatch, current_tag="v2.0")
+    apm.main()
+    git_calls = [c for c in calls if c[0][0] == "git"]
+    assert len(git_calls) >= 5
+    assert all(c[1] for c in git_calls)

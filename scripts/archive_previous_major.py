@@ -288,6 +288,10 @@ def main() -> int:
     archive if needed, and exits 0 on success/noop or non-zero on
     error.
     """
+    # Take the key out of the process environment right away so no child
+    # (gh, rsync, git config/commit) inherits it; only the ssh identity
+    # file written by ssh_deploy_env() carries it.
+    deploy_key = os.environ.pop("DOCS_DEPLOY_KEY", "")
     current_tag = os.environ["GITHUB_REF_NAME"]
     repo_name = os.environ["REPO_NAME"]
     target_repo = os.environ.get("TARGET_REPO", "OE5XRX/OE5XRX.github.io")
@@ -330,7 +334,6 @@ def main() -> int:
         f"current={current_tag} (Major={current_major})"
     )
 
-    deploy_key = os.environ.get("DOCS_DEPLOY_KEY", "")
     if not deploy_key.strip():
         print(
             "::error::DOCS_DEPLOY_KEY is not set — the org secret must be "
@@ -399,6 +402,7 @@ def _archive_over_ssh(
     _git(
         ["config", "user.email", "noreply@oe5xrx.org"],
         cwd=clone_dst,
+        env=env,
     )
     _git(["add", str(archive_dst.relative_to(clone_dst))], cwd=clone_dst, env=env)
     _git(
@@ -409,6 +413,7 @@ def _archive_over_ssh(
             f"before {current_tag} deploy",
         ],
         cwd=clone_dst,
+        env=env,
     )
     _git(["push", "origin", "main"], cwd=clone_dst, env=env)
     return 0
