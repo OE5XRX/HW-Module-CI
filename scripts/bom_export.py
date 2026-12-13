@@ -22,6 +22,7 @@ import argparse
 import csv
 import dataclasses
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -58,6 +59,33 @@ DEFAULT_PCB_SUPPLIER_NAME = "JLCPCB"
 # ---------------------------------------------------------------------------
 # Error collector
 # ---------------------------------------------------------------------------
+
+_failure_reported = False
+
+
+def report_failure(title: str, lines: list[str]) -> None:
+    """Make a failed sync visible in the GitHub UI: one ``::error::``
+    annotation plus a section in ``$GITHUB_STEP_SUMMARY`` (when set).
+
+    Only the given text is written — never environment, headers or the API
+    host.  Outside GitHub Actions the annotation is plain stderr text.
+    """
+    global _failure_reported
+    _failure_reported = True
+    detail = "; ".join(lines)
+    print("::error title=" + escape_annotation(title).replace(",", "%2C").replace(":", "%3A")
+          + "::" + escape_annotation(detail), file=sys.stderr)
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"### :x: {title}\n\n")
+            fh.writelines(f"- {line}\n" for line in lines)
+            fh.write("\n")
+    except OSError as exc:
+        log.warning("Failed to write GITHUB_STEP_SUMMARY: %s", exc)
+
 
 class ErrorCollector:
     """Collect non-fatal sync errors and emit a single summary at the end.
@@ -100,6 +128,10 @@ class ErrorCollector:
         for category, target, reason in self.errors:
             log.error("  [%s] %s — %s", category, target, reason)
         log.error("=" * 60)
+        report_failure(
+            f"InvenTree sync failed: {len(self.errors)} error(s)",
+            [f"[{c}] {t} — {r}" for c, t, r in self.errors],
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1468,5 +1500,20 @@ def main_variants(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def run() -> None:
+    """``main()`` with a guaranteed GitHub annotation on every failure path,
+    so an abort never leaves the step red without a visible reason."""
+    try:
+        main()
+    except SystemExit as exc:
+        if exc.code not in (None, 0) and not _failure_reported:
+            report_failure("InvenTree sync failed",
+                           [f"bom_export aborted (exit {exc.code}); see the step log"])
+        raise
+    except Exception as exc:
+        report_failure("InvenTree sync failed", [f"{type(exc).__name__}: {exc}"])
+        raise
+
+
 if __name__ == "__main__":
-    main()
+    run()

@@ -130,8 +130,15 @@ jobs:
         # Variant mode only after a successful export: a failed shared-stencil
         # check leaves variant-specific stencil files that must not be synced.
         # Without variants this runs always(), as before.
+        #
+        # Deliberately NOT continue-on-error: this is the last step and runs
+        # after the website deploy and the archive, so an InvenTree outage
+        # cannot block them (that was the reason for 7a30bb0). A failure here
+        # must still turn the job red — continue-on-error kept the run green
+        # and hid e.g. a 403 on the BOM reconcile. bom_export.py adds an
+        # ::error:: annotation and a $GITHUB_STEP_SUMMARY section.
+        # Re-run with `gh run rerun <id> --failed`.
         if: always() && (steps.export.outputs.variants == '' || steps.export.outcome == 'success')
-        continue-on-error: true
         shell: bash
         env:
           INVENTREE_API_TOKEN: ${{ secrets.INVENTREE_API_TOKEN }}

@@ -208,12 +208,17 @@ def main() -> int:
         "Refresh complete: %d refreshed, %d skipped, %d errors",
         refreshed, skipped, errors,
     )
-    # Total-failure signal (every part errored) → exit 1 so a future
-    # Slack/Discord notifier can hook onto it. Partial failures (some
-    # parts errored, some refreshed) still return 0 — those are noise,
-    # not blockers, and continue-on-error keeps the cron job green.
+    # Total failure (every part errored) → exit 1; the workflow step has no
+    # continue-on-error, so the run goes red and the annotation says why.
+    # Partial failures (some parts errored, some refreshed) return 0 with a
+    # warning annotation — noise, not a blocker.
     if errors > 0 and refreshed == 0:
+        print(f"::error title=InvenTree refresh failed::all {errors} part(s) failed to refresh",
+              file=sys.stderr)
         return 1
+    if errors > 0:
+        print(f"::warning title=InvenTree refresh partially failed::{errors} of "
+              f"{errors + refreshed + skipped} part(s) failed to refresh", file=sys.stderr)
     return 0
 
 
