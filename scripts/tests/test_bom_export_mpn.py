@@ -129,6 +129,12 @@ def test_find_parts_by_mpn_manufacturer_filter(mp_api):
     assert find_parts_by_mpn(MagicMock(), "X1", "Nobody") == []
 
 
+def test_find_parts_by_mpn_candidate_without_manufacturer(mp_api):
+    mp_api.mps = [mfr_part(1, "X1", 10, None), mfr_part(2, "X1", 11, 1)]
+    assert [p.pk for p in find_parts_by_mpn(MagicMock(), "X1", "G-NiceRF")] == [11]
+    assert [p.pk for p in find_parts_by_mpn(MagicMock(), "X1")] == [10, 11]
+
+
 def test_find_parts_by_mpn_unresolvable_manufacturer_raises(mp_api):
     mp_api.mps = [mfr_part(1, "X1", 10, 99)]
     with pytest.raises(RuntimeError, match="manufacturer"):

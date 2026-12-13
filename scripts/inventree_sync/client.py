@@ -600,6 +600,8 @@ def find_parts_by_mpn(
         if (mp.MPN or "").strip().casefold() != mpn.casefold():
             continue
         if manufacturer_name:
+            if mp.manufacturer is None:
+                continue  # no manufacturer set: cannot match a given name
             mfr = _resolve_manufacturer_name(api, int(mp.manufacturer))
             if not mfr:
                 raise RuntimeError(
