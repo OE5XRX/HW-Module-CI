@@ -339,7 +339,9 @@ def match_supplier_parts(
 
     for entry, reason in failures:
         if reporter is not None:
-            if entry.reference in already_creating:
+            # Only SKU lines can be CREATEd; an MPN-only line with the same
+            # reference (another variant) must still be reported.
+            if entry.reference in already_creating and (entry.lcsc or entry.mouser):
                 continue  # ensure_parts_exist already recorded this as CREATE
             reporter.record("FAIL", "Parts", entry.reference, reason)
         elif collector is not None:

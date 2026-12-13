@@ -258,6 +258,19 @@ def test_dry_run_mpn_reuse_and_fail():
     assert "SA818S-U" in reporter.records[1].detail
 
 
+def test_dry_run_mpn_fail_not_hidden_by_create_of_same_reference():
+    """Variant union: U101 with a new LCSC SKU (CREATE) in one variant and
+    MPN-only without a Part in another — the MPN miss must stay a FAIL."""
+    new_sku, mpn_miss = E("U101", lcsc=["C999"]), E("U101", mpn="SA818S-U")
+    reporter = DryRunReporter()
+    reporter.record("CREATE", "Parts", "U101")  # as ensure_parts_exist would
+    run_match([new_sku, mpn_miss], {}, reporter=reporter)
+    actions = [(r.action, r.target) for r in reporter.records]
+    assert actions == [("CREATE", "U101"), ("FAIL", "U101")]
+    assert "SA818S-U" in reporter.records[1].detail
+    assert reporter.has_failures()
+
+
 def test_dry_run_entry_without_sku_and_mpn_still_skip():
     reporter = DryRunReporter()
     ensure_parts_exist(MagicMock(), [E("TP1")], {}, reporter=reporter)
